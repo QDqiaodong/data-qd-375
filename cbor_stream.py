@@ -3,11 +3,13 @@
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import threading
 import uuid
 from pathlib import Path
@@ -105,6 +107,33 @@ REPLAYS_DIRNAME = 'replays'
 STAGING_PREFIX = '.staging-'
 TEMP_NAME_RE = re.compile(r'^\.(?:spool|meta)-(\d+)-[0-9a-f]{8,}\.tmp\Z')
 STAGING_NAME_RE = re.compile(r'^\.staging-(\d+)-[0-9a-f]{8,}\Z')
+
+# ---------------------------------------------------------------------------
+# Three-volume offline observation bundles (2-of-3 XOR reconstruction)
+#
+# An 8 MiB payload N is split at H = ceil(N/2): A = payload[:H],
+# B = payload[H:] (length N-H, zero-padded to H when N is odd).  The three
+# independently transportable volumes carry A, B||pad and A XOR B||pad.
+# Any two distinct, checksum-valid volumes of one bundle reconstruct the
+# exact original bytes.  Every volume is a self-describing binary file with a
+# header naming the bundle and volume index plus a SHA-256 whole-volume tag.
+# ---------------------------------------------------------------------------
+
+BUNDLE_MAGIC = b'FRMBND01'                    # 8-byte volume prefix
+BUNDLE_VERSION = 1
+BUNDLE_VOLUME_COUNT = 3
+BUNDLE_QUORUM = 2                             # any two of three suffice
+BUNDLE_SCHEME_XOR23 = 1                       # A, B||pad, A xor B||pad
+BUNDLE_DIGEST_SIZE = hashlib.sha256().digest_size
+BUNDLE_ID_PREFIX = 'bdl_'
+BUNDLE_ID_HEX_LEN = 32
+BUNDLE_MAX_BID_LEN = 128
+BUNDLE_MAX_HEADER_LEN = 4096
+BUNDLE_HEADER_PREFIX_LEN = 13                  # magic(8)+ver(1)+hlen(2)+bidlen(2)
+BUNDLE_HEADER_TAIL_LEN = 20                    # idx,cnt,scheme,flags(4)+N(8)+H(8)
+BUNDLE_SHARE_CHUNK = STREAM_CHUNK
+MAX_BUNDLE_SHARE_BYTES = (MAX_PAYLOAD_BYTES + 1) // 2   # 4 MiB for an 8 MiB payload
+BUNDLE_VOLUME_SIZE_LIMIT = 4 * 1024 * 1024 + 32 * 1024  # 4 MiB + 32 KiB, all overhead
 
 # Process-wide serialization of archive mutations keyed by resolved root.
 # The cross-process flock only coordinates separate processes; these reentrant
@@ -485,6 +514,249 @@ def _fsync_directory(path):
         pass
     finally:
         os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Bundle volume encoding / verification / reconstruction
+# ---------------------------------------------------------------------------
+
+class _BundleInvalid(Exception):
+    """A candidate volume is structurally truncated or malformed."""
+
+
+class _BundleVolume:
+    """One validated volume with its still-open file handle."""
+
+    __slots__ = ('handle', 'index', 'payload_length', 'share_length', 'header_len')
+
+    def __init__(self, handle, index, payload_length, share_length, header_len):
+        self.handle = handle
+        self.index = index
+        self.payload_length = payload_length
+        self.share_length = share_length
+        self.header_len = header_len
+
+
+def _new_bundle_id():
+    """A fresh, non-empty, opaque bundle identifier for one successful pack."""
+    return BUNDLE_ID_PREFIX + secrets.token_hex(BUNDLE_ID_HEX_LEN // 2)
+
+
+def _bundle_encode_header(bundle_id, volume_index, payload_length, share_length):
+    """Encode the fixed-shape volume header (the share starts right after it)."""
+    bid = bundle_id.encode('ascii')
+    if len(bid) > BUNDLE_MAX_BID_LEN:
+        raise ValueError('bundle id is too long')
+    header_len = (BUNDLE_HEADER_PREFIX_LEN + len(bid)
+                  + BUNDLE_HEADER_TAIL_LEN)
+    header = bytearray()
+    header += BUNDLE_MAGIC
+    header.append(BUNDLE_VERSION)
+    header += header_len.to_bytes(2, 'big')
+    header += len(bid).to_bytes(2, 'big')
+    header += bid
+    header.append(volume_index)
+    header.append(BUNDLE_VOLUME_COUNT)
+    header.append(BUNDLE_SCHEME_XOR23)
+    header.append(0)  # flags
+    header += payload_length.to_bytes(8, 'big')
+    header += share_length.to_bytes(8, 'big')
+    return bytes(header)
+
+
+def _bundle_read_exact(handle, size):
+    """Read exactly ``size`` bytes, coalescing short reads; EOF is invalid."""
+    pieces = []
+    remaining = size
+    while remaining > 0:
+        part = handle.read(remaining)
+        if not part:
+            raise _BundleInvalid('volume truncated')
+        pieces.append(part)
+        remaining -= len(part)
+    if len(pieces) == 1:
+        return pieces[0]
+    return b''.join(pieces)
+
+
+def _bundle_copy_limited(source, write, hasher, limit):
+    """Copy exactly ``limit`` payload bytes through bounded blocks.
+
+    Each block is handed to ``write`` and folded into ``hasher``; no payload
+    region is ever accumulated in Python memory.
+    """
+    remaining = limit
+    while remaining > 0:
+        want = BUNDLE_SHARE_CHUNK if remaining > BUNDLE_SHARE_CHUNK else remaining
+        block = source.read(want)
+        if not block:
+            raise _BundleInvalid('observation payload shorter than its record')
+        write(block)
+        hasher.update(block)
+        remaining -= len(block)
+
+
+def _bundle_write_xor_parity(source_a, source_b, target, hasher, length):
+    """Write ``A XOR Bp`` for ``length`` paired bytes into volume 2."""
+    remaining = length
+    while remaining > 0:
+        want = BUNDLE_SHARE_CHUNK if remaining > BUNDLE_SHARE_CHUNK else remaining
+        a = _bundle_read_exact(source_a, want)
+        b = source_b.read(want)
+        if len(b) < want:
+            # The B half is N-H bytes while the paired share is H bytes: for
+            # an odd payload there is one declared zero pad byte (and for a
+            # 1-byte payload the whole B half is empty).  Treat the EOF
+            # shortfall as that zero padding.
+            b = b + b'\x00' * (want - len(b))
+        # Big-integer XOR runs in C and keeps every live allocation bounded
+        # to one chunk (at most 64 KiB per operand/result).
+        mixed = (int.from_bytes(a, 'big') ^ int.from_bytes(b, 'big')).to_bytes(want, 'big')
+        target.write(mixed)
+        hasher.update(mixed)
+        remaining -= want
+
+
+def _inspect_bundle_volume(path, expected_bundle_id):
+    """Validate one volume path against the requested bundle.
+
+    Returns a :class:`_BundleVolume` (handle left open and positioned after
+    the trailer) for a complete, digest-valid volume of
+    ``expected_bundle_id``; returns ``None`` for a missing, unreadable,
+    non-regular, truncated, malformed, checksum-failing or foreign-bundle
+    file.  Failure paths close the handle they opened; a returned volume is
+    owned by the caller and must be closed.
+    """
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return None
+    try:
+        # Reject missing paths, directories, FIFOs and devices before opening
+        # (opening a FIFO read-only could block waiting for a writer).
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        handle = open(path, 'rb')
+    except OSError:
+        return None
+
+    volume = None
+    try:
+        try:
+            stat_result = os.fstat(handle.fileno())
+        except OSError:
+            return None
+        if not stat.S_ISREG(stat_result.st_mode):
+            return None
+
+        magic = _bundle_read_exact(handle, len(BUNDLE_MAGIC))
+        if magic != BUNDLE_MAGIC:
+            return None
+        prefix = _bundle_read_exact(handle, 5)
+        version = prefix[0]
+        header_len = int.from_bytes(prefix[1:3], 'big')
+        bid_len = int.from_bytes(prefix[3:5], 'big')
+        if version != BUNDLE_VERSION:
+            return None
+        if not (1 <= bid_len <= BUNDLE_MAX_BID_LEN):
+            return None
+        if header_len != (BUNDLE_HEADER_PREFIX_LEN + bid_len
+                          + BUNDLE_HEADER_TAIL_LEN):
+            return None
+        if header_len > BUNDLE_MAX_HEADER_LEN:
+            return None
+
+        tail = _bundle_read_exact(handle, bid_len + BUNDLE_HEADER_TAIL_LEN)
+        try:
+            bundle_id = tail[:bid_len].decode('ascii')
+        except UnicodeDecodeError:
+            return None
+        # Volumes of another package cannot participate; skip the expensive
+        # whole-file checksum for them.
+        if bundle_id != expected_bundle_id:
+            return None
+
+        pos = bid_len
+        index = tail[pos]
+        count = tail[pos + 1]
+        scheme = tail[pos + 2]
+        flags = tail[pos + 3]
+        payload_length = int.from_bytes(tail[pos + 4:pos + 12], 'big')
+        share_length = int.from_bytes(tail[pos + 12:pos + 20], 'big')
+
+        if count != BUNDLE_VOLUME_COUNT or not (0 <= index < count):
+            return None
+        if scheme != BUNDLE_SCHEME_XOR23 or flags != 0:
+            return None
+        if payload_length > MAX_PAYLOAD_BYTES:
+            return None
+        if share_length != (payload_length + 1) // 2:
+            return None
+        if share_length > MAX_BUNDLE_SHARE_BYTES:
+            return None
+
+        expected_size = header_len + share_length + BUNDLE_DIGEST_SIZE
+        if stat_result.st_size != expected_size:
+            # Truncated tail, appended bytes or a replaced/shrunk file.
+            return None
+
+        # Whole-volume integrity check over every header and share byte.
+        digest = hashlib.sha256()
+        digest.update(BUNDLE_MAGIC)
+        digest.update(prefix)
+        digest.update(tail)
+        remaining = share_length
+        while remaining > 0:
+            want = BUNDLE_SHARE_CHUNK if remaining > BUNDLE_SHARE_CHUNK else remaining
+            block = handle.read(want)
+            if not block:
+                return None
+            digest.update(block)
+            remaining -= len(block)
+
+        tag = _bundle_read_exact(handle, BUNDLE_DIGEST_SIZE)
+        if not hmac.compare_digest(tag, digest.digest()):
+            return None
+
+        volume = _BundleVolume(handle, index, payload_length,
+                               share_length, header_len)
+        return volume
+    except _BundleInvalid:
+        return None
+    except (OSError, ValueError):
+        return None
+    finally:
+        if volume is None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+def _bundle_stream_share(volume, length, sink):
+    """Stream the first ``length`` bytes of a validated volume's share."""
+    handle = volume.handle
+    handle.seek(volume.header_len)
+    done = 0
+    while done < length:
+        want = BUNDLE_SHARE_CHUNK if length - done > BUNDLE_SHARE_CHUNK else length - done
+        block = _bundle_read_exact(handle, want)
+        sink.write(block)
+        done += len(block)
+
+
+def _bundle_stream_xor(volume_a, volume_b, length, sink):
+    """Stream ``share_a[:length] XOR share_b[:length]`` to ``sink``."""
+    handle_a = volume_a.handle
+    handle_b = volume_b.handle
+    handle_a.seek(volume_a.header_len)
+    handle_b.seek(volume_b.header_len)
+    done = 0
+    while done < length:
+        want = BUNDLE_SHARE_CHUNK if length - done > BUNDLE_SHARE_CHUNK else length - done
+        a = _bundle_read_exact(handle_a, want)
+        b = _bundle_read_exact(handle_b, want)
+        mixed = (int.from_bytes(a, 'big') ^ int.from_bytes(b, 'big')).to_bytes(want, 'big')
+        sink.write(mixed)
+        done += want
 
 
 class FramedArchive:
@@ -877,6 +1149,124 @@ class FramedArchive:
             self._stream_handle(handle, sink)
         return True
 
+    # -- three-volume offline bundles --------------------------------------
+
+    def pack_observation(self, station, seq, targets):
+        """Pack the current observation into three independent volumes.
+
+        ``targets`` is an iterable of exactly three distinct empty binary
+        receivers (objects with a blocking ``write``; paths are accepted as
+        well and opened ``wb``).  Each receiver gets one complete volume that
+        names the returned ``bundle_id`` and its own volume index (0..2) and
+        carries a SHA-256 tag over the whole volume.  Any two of the three
+        volumes reconstruct the original payload via
+        :func:`restore_observation`.
+
+        Returns the fresh non-empty ``bundle_id`` for a successful pack; every
+        call produces an independent package.  Returns ``None`` when
+        ``(station, seq)`` has no current record -- in that case no target is
+        written at all.  Packing is read-only with respect to the archive:
+        records, quotas and replay pins are untouched.  All payload bytes
+        flow through bounded buffers (two sequential passes over the stored
+        payload), so an 8 MiB pack stays within the tracemalloc bound.
+        """
+        payload_path = self._current_payload_path(station, seq)
+        if payload_path is None:
+            return None
+
+        try:
+            target_list = list(targets)
+        except TypeError as exc:
+            raise ValueError('targets must be an iterable of three receivers') from exc
+        if len(target_list) != BUNDLE_VOLUME_COUNT:
+            raise ValueError('pack_observation requires exactly three targets')
+
+        # Open the stored payload before writing any receiver so a missing or
+        # concurrently removed record leaves all three targets untouched.
+        try:
+            source = open(payload_path, 'rb')
+        except OSError:
+            return None
+
+        owned_targets = []
+        writers = []
+        try:
+            payload_length = os.fstat(source.fileno()).st_size
+            if payload_length > MAX_PAYLOAD_BYTES:
+                raise ValueError('payload exceeds the 8 MiB bundle limit')
+            share_length = (payload_length + 1) // 2
+            raw_b_length = payload_length - share_length  # N - ceil(N/2)
+
+            bundle_id = _new_bundle_id()
+            headers = [
+                _bundle_encode_header(bundle_id, index, payload_length, share_length)
+                for index in range(BUNDLE_VOLUME_COUNT)
+            ]
+            hashers = [hashlib.sha256() for _ in range(BUNDLE_VOLUME_COUNT)]
+
+            for target in target_list:
+                if isinstance(target, (str, bytes, os.PathLike)):
+                    owned = open(target, 'wb')
+                    owned_targets.append(owned)
+                    writers.append(owned)
+                else:
+                    writers.append(target)
+
+            # Each volume starts with its self-describing header; the header
+            # bytes are part of that volume's integrity coverage.
+            for index in range(BUNDLE_VOLUME_COUNT):
+                writers[index].write(headers[index])
+                hashers[index].update(headers[index])
+
+            # Pass 1, sequential over the payload:
+            #   volume 0 share = A  = payload[0 : H]
+            #   volume 1 share = Bp = payload[H : N] followed by zero padding
+            #                          to H bytes (at most one pad byte).
+            _bundle_copy_limited(source, writers[0].write,
+                                 hashers[0], share_length)
+            _bundle_copy_limited(source, writers[1].write,
+                                 hashers[1], raw_b_length)
+            padding_length = share_length - raw_b_length
+            if padding_length:
+                padding = b'\x00' * padding_length
+                writers[1].write(padding)
+                hashers[1].update(padding)
+
+            # Pass 2: volume 2 share = A XOR Bp, pairing the two halves by
+            # offset.  A second read handle walks the B half from its start;
+            # the first handle is rewound to the A half.
+            source.seek(0)
+            parity_source = open(payload_path, 'rb')
+            try:
+                parity_source.seek(share_length)
+                _bundle_write_xor_parity(
+                    source, parity_source, writers[2], hashers[2], share_length)
+            finally:
+                parity_source.close()
+
+            # Whole-volume integrity trailers, one per receiver.
+            for index in range(BUNDLE_VOLUME_COUNT):
+                writers[index].write(hashers[index].digest())
+
+            # Push small buffered prefix/trailer bytes of caller-owned
+            # buffered receivers; never close an object we did not open.
+            for writer in writers:
+                flush = getattr(writer, 'flush', None)
+                if callable(flush):
+                    flush()
+
+            return bundle_id
+        finally:
+            try:
+                source.close()
+            except OSError:
+                pass
+            for owned in owned_targets:
+                try:
+                    owned.close()
+                except OSError:
+                    pass
+
     # -- replay pinning ------------------------------------------------------
 
     def _replay_token_dir(self, token):
@@ -1183,4 +1573,101 @@ class FramedArchive:
             shutil.rmtree(token_dir)
             _fsync_directory(self.replays_dir)
             return True
+
+
+# ---------------------------------------------------------------------------
+# Independent offline-bundle restoration entry point
+# ---------------------------------------------------------------------------
+
+def restore_observation(bundle_id, volumes, sink, scratch_dir=None):
+    """Restore one packed observation from up to three local volume paths.
+
+    ``volumes`` is an arbitrary-order iterable of at most three local file
+    paths; missing paths, repeated paths and duplicate copies of the same
+    volume are tolerated and the duplicate counts once.  A volume is used
+    only when it is a regular file whose header names ``bundle_id`` and its
+    own index (0..2), whose declared size matches, and whose SHA-256 whole
+    volume tag verifies.  Truncated, checksum-failing or foreign-bundle
+    volumes are ignored.
+
+    When at least two distinct valid volumes of ``bundle_id`` are available
+    the original payload is reconstructed (direct concatenation of the two
+    data shares, or bounded XOR with the parity share) and streamed to the
+    blocking, non-readbackable ``sink``; returns ``True``.  Otherwise returns
+    ``False`` and ``sink.write`` is never called.  Every candidate volume is
+    fully read and checksum-verified before the first sink write, so a tail
+    defect can never cause a prefix delivery.  Verified handles stay open
+    for the whole delivery: replacing a volume path (``os.replace`` of another
+    file onto it) after the first sink byte cannot change the bytes being
+    delivered.  A ``sink.write`` exception propagates to the caller.
+
+    The streaming/XOR design needs no local work files; ``scratch_dir`` is
+    accepted for interface compatibility and nothing is left in it (or
+    anywhere) on return or exception.  All buffers are bounded at
+    ``STREAM_CHUNK`` so an 8 MiB restore stays within the tracemalloc peak
+    bound.
+    """
+    if not isinstance(bundle_id, str) or not bundle_id:
+        return False
+    write = getattr(sink, 'write', None)
+    if not callable(write):
+        raise TypeError('sink must be a binary receiver with a write(data) method')
+
+    open_volumes = []
+    by_index = {}
+    try:
+        for path in volumes:
+            volume = _inspect_bundle_volume(path, bundle_id)
+            if volume is None:
+                continue
+            # Keep every opened handle alive until delivery finishes (or the
+            # False return closes them via the finally below).
+            open_volumes.append(volume.handle)
+            if volume.index not in by_index:
+                # Repeated path or another byte-identical copy of the same
+                # volume: same bundle identity/index, counted exactly once.
+                by_index[volume.index] = volume
+
+        if len(by_index) < BUNDLE_QUORUM:
+            return False
+
+        first = next(iter(by_index.values()))
+        payload_length = first.payload_length
+        share_length = first.share_length
+        if any(volume.payload_length != payload_length
+               or volume.share_length != share_length
+               for volume in by_index.values()):
+            # Genuine volumes of one pack always agree; inconsistent claims
+            # cannot be safely reconstructed.
+            return False
+
+        volume0 = by_index.get(0)
+        volume1 = by_index.get(1)
+        volume2 = by_index.get(2)
+        raw_b_length = payload_length - share_length  # N - ceil(N/2)
+
+        if volume0 is not None and volume1 is not None:
+            # The two data shares: A then the unpadded B prefix of Bp.
+            _bundle_stream_share(volume0, share_length, sink)
+            _bundle_stream_share(volume1, raw_b_length, sink)
+        elif volume0 is not None and volume2 is not None:
+            # A is direct; B = A XOR P (only the real B prefix is emitted).
+            _bundle_stream_share(volume0, share_length, sink)
+            _bundle_stream_xor(volume0, volume2, raw_b_length, sink)
+        elif volume1 is not None and volume2 is not None:
+            # A = Bp XOR P (full H, including the odd-length zero pad),
+            # then the unpadded B prefix from volume 1.
+            _bundle_stream_xor(volume1, volume2, share_length, sink)
+            _bundle_stream_share(volume1, raw_b_length, sink)
+        else:
+            return False
+
+        return True
+    finally:
+        for handle in open_volumes:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
 
