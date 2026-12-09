@@ -1,5 +1,6 @@
 """Decode length-bounded CBOR sequence records in a small telemetry profile."""
 
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -12,6 +13,7 @@ import shutil
 import stat
 import threading
 import uuid
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 MAX_RECORD = 64 * 1024
@@ -107,6 +109,17 @@ REPLAYS_DIRNAME = 'replays'
 STAGING_PREFIX = '.staging-'
 TEMP_NAME_RE = re.compile(r'^\.(?:spool|meta)-(\d+)-[0-9a-f]{8,}\.tmp\Z')
 STAGING_NAME_RE = re.compile(r'^\.staging-(\d+)-[0-9a-f]{8,}\Z')
+
+# Calibration edits are small in-place byte ranges over an existing version:
+# at most 16 segments whose replacement bytes total at most 128 KiB.  The
+# calibrated current version is stored as the immutable original payload
+# (shared by the replay hard link) plus this compact patch map, so a
+# calibration never rewrites the 8 MiB observation and never disturbs the
+# pinned pre-calibration replay bytes.
+MAX_CALIBRATION_EDITS = 16
+MAX_CALIBRATION_EDIT_BYTES = 128 * 1024
+CALIB_FORMAT = 'framed-calibration/1'
+CALIB_META_VERSION = 3
 
 # ---------------------------------------------------------------------------
 # Three-volume offline observation bundles (2-of-3 XOR reconstruction)
@@ -759,6 +772,246 @@ def _bundle_stream_xor(volume_a, volume_b, length, sink):
         done += want
 
 
+# ---------------------------------------------------------------------------
+# Calibrated current versions: immutable base payload + in-place edit map
+#
+# A calibration changes a few small byte ranges of an archived observation
+# while keeping the same logical length.  The 8 MiB base file stays untouched
+# (it is exactly the inode a pre-calibration replay pins with a hard link),
+# and the edit map lives in the record metadata.  ``_LogicalPayload`` presents
+# the reconstructed current bytes as an ordinary seekable binary file so
+# ``copy_payload`` and the two-pass bundle packer need no payload assembly.
+# ---------------------------------------------------------------------------
+
+def _validate_calib_edits(edits, length):
+    """Validate and normalize ``calibrate_replay`` edit details.
+
+    Returns a tuple of ``(offset, data)`` sorted by offset.  Raises
+    ``ValueError`` for every compliance problem (count, shape, types, empty
+    data, bounds or overlapping segments).  This never touches the archive.
+    """
+    try:
+        raw_edits = list(edits)
+    except TypeError as exc:
+        raise ValueError('edits must be an iterable of (offset, bytes) pairs') from exc
+
+    if not (1 <= len(raw_edits) <= MAX_CALIBRATION_EDITS):
+        raise ValueError('edits must contain between 1 and %d segments'
+                         % MAX_CALIBRATION_EDITS)
+
+    normalized = []
+    intervals = []
+    total_bytes = 0
+    for item in raw_edits:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError('each edit must be a (byte_offset, non_empty_bytes) pair')
+        offset, data = item
+        # bool is a subclass of int but is not a legitimate byte offset.
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            raise ValueError('edit offset must be a non-negative integer')
+        if offset < 0:
+            raise ValueError('edit offset must be non-negative')
+        if not isinstance(data, bytes) or len(data) == 0:
+            raise ValueError('edit data must be non-empty bytes')
+        end = offset + len(data)
+        if end > length:
+            raise ValueError('edit segment at offset %d exceeds observation length %d'
+                             % (offset, length))
+        total_bytes += len(data)
+        if total_bytes > MAX_CALIBRATION_EDIT_BYTES:
+            raise ValueError('total replacement length exceeds %d KiB'
+                             % (MAX_CALIBRATION_EDIT_BYTES // 1024))
+        normalized.append((offset, data))
+        intervals.append((offset, end))
+
+    intervals.sort()
+    for index in range(1, len(intervals)):
+        prev_start, prev_end = intervals[index - 1]
+        start, _end = intervals[index]
+        if start < prev_end:
+            raise ValueError('edit segments must not overlap: '
+                             '[%d,%d) and [%d,...)' % (prev_start, prev_end, start))
+
+    normalized.sort(key=lambda item: item[0])
+    return tuple(normalized)
+
+
+def _merge_calib_edits(base_edits, new_edits):
+    """Merge a new override map onto an existing cumulative patch map.
+
+    Both maps are sorted, non-overlapping ``(offset, data)`` ranges relative
+    to the same immutable base.  New ranges override older ones wherever they
+    intersect; the result is again a sorted, non-overlapping map covering the
+    final logical version.  Adjacent atomic pieces are kept separate, which
+    keeps this small and simple (at most a few dozen segments).
+    """
+    base = [(int(offset), bytes(data)) for offset, data in base_edits]
+    new = [(int(offset), bytes(data)) for offset, data in new_edits]
+    if not base:
+        return tuple(new)
+    if not new:
+        return tuple(base)
+
+    boundaries = set()
+    for offset, data in base:
+        boundaries.add(offset)
+        boundaries.add(offset + len(data))
+    for offset, data in new:
+        boundaries.add(offset)
+        boundaries.add(offset + len(data))
+    cuts = sorted(boundaries)
+
+    def covering(edits, pos):
+        for offset, data in edits:
+            if offset <= pos < offset + len(data):
+                return offset, data
+        return None
+
+    merged = []
+    for left, right in zip(cuts, cuts[1:]):
+        length = right - left
+        winner = covering(new, left)
+        if winner is None:
+            winner = covering(base, left)
+        if winner is None:
+            continue  # untouched base range; no patch interval here
+        offset, data = winner
+        piece = data[left - offset:right - offset]
+        merged.append((left, piece))
+    return tuple(merged)
+
+
+def _decode_calib_edits(raw_edits):
+    """Decode the JSON-ish ``[[offset, base64], ...]`` patch representation."""
+    edits = []
+    for item in raw_edits:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError('malformed calibration edit entry')
+        offset = int(item[0])
+        data = base64.b64decode(item[1], validate=True)
+        if not data:
+            raise ValueError('empty calibration edit')
+        edits.append((offset, data))
+    edits.sort(key=lambda item: item[0])
+    return tuple(edits)
+
+
+class _LogicalPayload:
+    """Seekable read-only view of a logical payload with in-place edits.
+
+    The base file is the immutable original observation (an 8 MiB regular
+    file, possibly hard-linked to replay pins).  ``edits`` is a sorted,
+    non-overlapping tuple of ``(offset, data)`` ranges that override the
+    base at the same offsets and therefore preserve the logical length.
+
+    Every read is bounded by the caller-requested size; untouched runs are
+    served directly from the base handle and only blocks intersecting an
+    edit are assembled in a small ``bytearray`` (at most one read chunk plus
+    the compact edit bytes).
+    """
+
+    __slots__ = ('_base', 'length', '_edits', '_starts', 'pos')
+
+    def __init__(self, base_path, length, edits=()):
+        self._base = open(str(base_path), 'rb')
+        self.length = int(length)
+        self._edits = tuple(
+            (int(offset), bytes(data), int(offset) + len(data))
+            for offset, data in sorted(edits, key=lambda item: int(item[0])))
+        self._starts = [item[0] for item in self._edits]
+        self.pos = 0
+
+    def _range_touched(self, start, end):
+        """Whether ``[start, end)`` intersects any edit interval."""
+        index = bisect_right(self._starts, start) - 1
+        if index >= 0 and self._edits[index][2] > start:
+            return True
+        nxt = bisect_left(self._starts, start)
+        return nxt < len(self._edits) and self._edits[nxt][0] < end
+
+    def read(self, size=-1):
+        if self.pos >= self.length:
+            return b''
+        if size is None or size < 0:
+            size = self.length - self.pos
+        want = min(int(size), self.length - self.pos)
+        start = self.pos
+        end = start + want
+
+        if not self._range_touched(start, end):
+            self._base.seek(start)
+            chunk = self._base.read(want)
+            self.pos = start + len(chunk)
+            return chunk
+
+        out = bytearray()
+        cur = start
+        while cur < end:
+            index = bisect_right(self._starts, cur) - 1
+            if index >= 0 and self._edits[index][0] <= cur < self._edits[index][2]:
+                edit_start, data, edit_end = self._edits[index]
+                piece_end = min(end, edit_end)
+                data_start = cur - edit_start
+                out.extend(data[data_start:data_start + (piece_end - cur)])
+                cur = piece_end
+            else:
+                nxt = bisect_left(self._starts, cur)
+                next_start = self._edits[nxt][0] if nxt < len(self._edits) else self.length
+                run_end = min(end, next_start)
+                self._base.seek(cur)
+                chunk = self._base.read(run_end - cur)
+                if not chunk:
+                    break
+                out.extend(chunk)
+                cur += len(chunk)
+        self.pos = cur
+        return bytes(out)
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_SET:
+            pos = offset
+        elif whence == os.SEEK_CUR:
+            pos = self.pos + offset
+        elif whence == os.SEEK_END:
+            pos = self.length + offset
+        else:
+            raise ValueError('unsupported seek whence: %r' % (whence,))
+        if pos < 0:
+            raise ValueError('seek before the start of the payload')
+        self.pos = pos
+        return pos
+
+    def tell(self):
+        return self.pos
+
+    def close(self):
+        try:
+            self._base.close()
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _read_exact_at(reader, offset, length):
+    """Read exactly ``length`` logical bytes at ``offset`` via a reader."""
+    reader.seek(offset)
+    pieces = []
+    remaining = length
+    while remaining > 0:
+        chunk = reader.read(remaining)
+        if not chunk:
+            raise _BundleInvalid('logical payload shorter than declared length')
+        pieces.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(pieces)
+
+
 class FramedArchive:
     """Local directory archive of length-framed CBOR observation records.
 
@@ -1046,8 +1299,14 @@ class FramedArchive:
             if existing is not None:
                 same_payload = False
                 if existing['length'] == spool.length:
+                    # Judge against the CURRENT logical version, which may be
+                    # a calibrated overlay over the immutable base file.
                     spool.close()
-                    same_payload = _files_equal(spool.path, existing['payload'])
+                    version = self._current_version(station, seq)
+                    if (version is not None
+                            and version['length'] == spool.length
+                            and self._spool_matches_version(spool.path, version)):
+                        same_payload = True
                 spool.discard()
                 return STATUS_DUPLICATE if same_payload else STATUS_CONFLICT
 
@@ -1100,13 +1359,15 @@ class FramedArchive:
 
     # -- export ------------------------------------------------------------
 
-    def _current_payload_path(self, station, seq):
-        """Locate the durable current payload for an identity.
+    def _current_version(self, station, seq):
+        """Snapshot the durable CURRENT logical version for an identity.
 
         Resolved from disk on every call so an archive opened before another
-        process/thread retired or re-ingested a record immediately observes
-        the committed state.  Returns ``None`` when the identity is absent or
-        its commit is incomplete.
+        process/thread retired, re-ingested or calibrated a record immediately
+        observes the committed state.  Returns a descriptor dict with the
+        logical length, current ``rid``, the immutable base payload path and the
+        sorted in-place edit map (empty for an ordinary ingested record);
+        returns ``None`` when the identity is absent or its commit incomplete.
         """
         record_dir = self.records_dir / station / str(seq)
         meta_path = record_dir / 'meta.json'
@@ -1114,13 +1375,60 @@ class FramedArchive:
         try:
             with open(meta_path, 'r', encoding='utf-8') as handle:
                 meta = json.load(handle)
-            int(meta['seq'])
-            int(meta['length'])
+            length = int(meta['length'])
         except (OSError, ValueError, KeyError, TypeError):
             return None
         if not payload_path.is_file():
             return None
-        return payload_path
+        edits = ()
+        calib = meta.get('calib')
+        if isinstance(calib, dict):
+            try:
+                edits = _decode_calib_edits(calib.get('edits', ()))
+            except (ValueError, TypeError):
+                return None
+        return {
+            'station': station,
+            'seq': seq,
+            'length': length,
+            'rid': meta.get('rid'),
+            'meta': meta,
+            'record_dir': record_dir,
+            'base_path': str(payload_path),
+            'edits': edits,
+        }
+
+    def _current_payload_path(self, station, seq):
+        """Locate the durable base payload for an identity.
+
+        Retained for internal/tooling use; logical reads should go through
+        :meth:`_current_version` + :class:`_LogicalPayload` so calibrated
+        versions are reconstructed.
+        """
+        version = self._current_version(station, seq)
+        return version['base_path'] if version is not None else None
+
+    @staticmethod
+    def _open_version_reader(version):
+        """Open a bounded, seekable reader for a version snapshot."""
+        return _LogicalPayload(version['base_path'], version['length'],
+                               version['edits'])
+
+    @staticmethod
+    def _spool_matches_version(spool_path, version):
+        """Stream-compare a freshly spooled payload with a logical version."""
+        try:
+            with open(spool_path, 'rb') as incoming, \
+                    FramedArchive._open_version_reader(version) as current:
+                while True:
+                    chunk_a = incoming.read(STREAM_CHUNK)
+                    chunk_b = current.read(STREAM_CHUNK)
+                    if chunk_a != chunk_b:
+                        return False
+                    if not chunk_a:
+                        return True
+        except OSError:
+            return False
 
     @staticmethod
     def _stream_handle(handle, sink):
@@ -1134,19 +1442,22 @@ class FramedArchive:
     def copy_payload(self, station, seq, sink):
         """Write the stored logical payload to blocking receiver ``sink``.
 
-        Returns ``True`` when the record exists and the payload was copied,
-        ``False`` (without writing anything) when the identity is unknown.
+        Uses the current version at call time: an ordinary record is streamed
+        from its payload file while a calibrated record is reconstructed from
+        its immutable base plus its committed edit map.  Returns ``True`` when
+        the record exists and the payload was copied, ``False`` (without
+        writing anything) when the identity is unknown.
         """
-        payload_path = self._current_payload_path(station, seq)
-        if payload_path is None:
+        version = self._current_version(station, seq)
+        if version is None:
             return False
         try:
-            handle = open(payload_path, 'rb')
+            reader = self._open_version_reader(version)
         except OSError:
             # A concurrent retirement/removal won the race after resolution.
             return False
-        with handle:
-            self._stream_handle(handle, sink)
+        with reader:
+            self._stream_handle(reader, sink)
         return True
 
     # -- three-volume offline bundles --------------------------------------
@@ -1169,9 +1480,15 @@ class FramedArchive:
         records, quotas and replay pins are untouched.  All payload bytes
         flow through bounded buffers (two sequential passes over the stored
         payload), so an 8 MiB pack stays within the tracemalloc bound.
+
+        The current version is snapshotted when the call resolves the record
+        and both pass handles are opened from that same snapshot before any
+        target byte is written; a calibration (or retire/re-ingest) that
+        commits while a receiver is blocked therefore cannot change the
+        version the three volumes are built from.
         """
-        payload_path = self._current_payload_path(station, seq)
-        if payload_path is None:
+        version = self._current_version(station, seq)
+        if version is None:
             return None
 
         try:
@@ -1181,17 +1498,25 @@ class FramedArchive:
         if len(target_list) != BUNDLE_VOLUME_COUNT:
             raise ValueError('pack_observation requires exactly three targets')
 
-        # Open the stored payload before writing any receiver so a missing or
-        # concurrently removed record leaves all three targets untouched.
+        # Open both version readers before writing any receiver so a missing
+        # or concurrently removed record leaves all three targets untouched
+        # and the two passes pin the very same version/inode for the pack.
+        source = None
+        parity_source = None
         try:
-            source = open(payload_path, 'rb')
+            source = self._open_version_reader(version)
+            parity_source = self._open_version_reader(version)
         except OSError:
+            if source is not None:
+                source.close()
+            if parity_source is not None:
+                parity_source.close()
             return None
 
         owned_targets = []
         writers = []
         try:
-            payload_length = os.fstat(source.fileno()).st_size
+            payload_length = version['length']
             if payload_length > MAX_PAYLOAD_BYTES:
                 raise ValueError('payload exceeds the 8 MiB bundle limit')
             share_length = (payload_length + 1) // 2
@@ -1233,10 +1558,11 @@ class FramedArchive:
                 hashers[1].update(padding)
 
             # Pass 2: volume 2 share = A XOR Bp, pairing the two halves by
-            # offset.  A second read handle walks the B half from its start;
-            # the first handle is rewound to the A half.
+            # offset.  The second snapshot reader walks the B half from its
+            # start; the first reader is rewound to the A half.  Both readers
+            # were opened from the same version snapshot before any target
+            # write, so a calibration committed mid-pack cannot switch them.
             source.seek(0)
-            parity_source = open(payload_path, 'rb')
             try:
                 parity_source.seek(share_length)
                 _bundle_write_xor_parity(
@@ -1261,6 +1587,11 @@ class FramedArchive:
                 source.close()
             except OSError:
                 pass
+            if parity_source is not None:
+                try:
+                    parity_source.close()
+                except OSError:
+                    pass
             for owned in owned_targets:
                 try:
                     owned.close()
@@ -1421,14 +1752,27 @@ class FramedArchive:
                     rid = self._ensure_record_rid(meta_path, meta)
                     pin_name = '%d.bin' % seq
                     pin_path = payloads_dir / pin_name
+                    # The pin is always the immutable base payload inode
+                    # (hard link where supported).  A calibrated current
+                    # version additionally carries its compact edit map in
+                    # the batch document so copy_replay reconstructs exactly
+                    # the bytes that were current when begin_replay ran.
                     pin_kind = self._pin_payload(payload_path, pin_path)
-                    records_doc[str(seq)] = {
+                    entry = {
                         'rid': rid,
                         'length': int(meta['length']),
                         'sha256': meta.get('sha256'),
                         'pin': 'payloads/' + pin_name,
                         'pin_kind': pin_kind,
                     }
+                    calib = meta.get('calib')
+                    if isinstance(calib, dict) and calib.get('edits'):
+                        overlay_edits = _decode_calib_edits(calib['edits'])
+                        entry['overlay_edits'] = [
+                            [offset, base64.b64encode(data).decode('ascii')]
+                            for offset, data in overlay_edits
+                        ]
+                    records_doc[str(seq)] = entry
                     seqs.append(seq)
 
                 doc = {
@@ -1461,7 +1805,9 @@ class FramedArchive:
 
         Returns ``True`` only for a live token whose fixed batch contains
         ``seq``; invalid/ended tokens and foreign seqs return ``False``
-        without writing to ``sink``.
+        without writing to ``sink``.  Plain pins stream the hard-linked/copied
+        pin file directly; a pin taken after a calibration reconstructs the
+        pinned calibrated version from the base pin plus the batch edit map.
         """
         doc = self._load_replay(token)
         if doc is None or not _valid_uint_seq(seq):
@@ -1469,9 +1815,23 @@ class FramedArchive:
         entry = doc['records'].get(str(seq))
         if not isinstance(entry, dict):
             return False
-        pin_path = self._replay_token_dir(token) / entry['pin']
+        token_dir = self._replay_token_dir(token)
+        pin_path = token_dir / entry['pin']
         if not pin_path.is_file():
             return False
+
+        overlay = entry.get('overlay_edits')
+        if isinstance(overlay, list) and overlay:
+            try:
+                length = int(entry['length'])
+                edits = _decode_calib_edits(overlay)
+                reader = _LogicalPayload(str(pin_path), length, edits)
+            except (ValueError, TypeError, OSError):
+                return False
+            with reader:
+                self._stream_handle(reader, sink)
+            return True
+
         try:
             handle = open(pin_path, 'rb')
         except OSError:
@@ -1480,6 +1840,146 @@ class FramedArchive:
         with handle:
             self._stream_handle(handle, sink)
         return True
+
+    def calibrate_replay(self, token, seq, edits):
+        """Correct only the erroneous byte ranges of a pinned observation.
+
+        ``token``/``seq`` name an observation in a still-active replay batch.
+        ``edits`` is 1..16 ``(zero_based_offset, non_empty_bytes)`` pairs in
+        arbitrary order; segments must be non-overlapping, lie within the
+        observation's original length and total at most 128 KiB of replacement
+        bytes.
+
+        The calibration publishes a new same-length current version whose
+        logical bytes are the immutable pre-calibration base (still pinned by
+        the old replay via its hard link) with the edit map applied in the
+        record metadata.  Record count and logical byte quota do not change,
+        and the new ``rid`` means the old replay can no longer retire the
+        current record.  The commit is a single atomic metadata rename, so a
+        process killed before confirmation leaves either the complete old or
+        the complete new version after reopen.
+
+        Returns ``False`` for an invalid/ended token, a seq absent from the
+        batch, an already retired current observation, a concurrent/re-entrant
+        calibration loser, or a pinned version that is no longer current
+        (retired and re-ingested at the reused seq, or already calibrated via
+        this replay).  For an observation that still matches the pin,
+        non-compliant ``edits`` raise :class:`ValueError` with the record and
+        replay untouched.  Returns ``True`` only when at least one byte
+        actually changes.
+        """
+        doc = self._load_replay(token)
+        if doc is None or not _valid_uint_seq(seq):
+            return False
+        entry = doc['records'].get(str(seq))
+        if not isinstance(entry, dict):
+            return False
+        token_dir = self._replay_token_dir(token)
+        if token_dir is None or not (token_dir / entry['pin']).is_file():
+            return False
+
+        station = doc['station']
+        record_dir = self.records_dir / station / str(seq)
+        meta_path = record_dir / 'meta.json'
+        payload_path = record_dir / 'payload.bin'
+
+        with self._write_lock():
+            # Re-validate the batch under the commit lock: end_replay or a
+            # concurrent calibration may have changed the state since the
+            # lock-free load above.
+            live_doc = self._load_replay(token)
+            if live_doc is None:
+                return False
+            live_entry = live_doc['records'].get(str(seq))
+            if not isinstance(live_entry, dict):
+                return False
+
+            try:
+                with open(meta_path, 'r', encoding='utf-8') as handle:
+                    meta = json.load(handle)
+                current_rid = meta.get('rid')
+                length = int(meta['length'])
+            except (OSError, ValueError, KeyError, TypeError):
+                # Metadata unreadable or the record commit is incomplete.
+                return False
+            if not payload_path.is_file():
+                # The current observation has been retired (record dir gone).
+                return False
+
+            pinned_rid = live_entry.get('rid')
+            if not isinstance(pinned_rid, str) or current_rid != pinned_rid:
+                # Stale pin: the record was retired/re-ingested at this seq
+                # (a fresh rid) or already calibrated through this same
+                # replay (this commit always mints a fresh rid).  The old
+                # replay must never drive or retire the new version.
+                return False
+
+            # The observation still exactly matches the pinned version.  Now
+            # enforce every edit-detail rule; a ValueError here must leave
+            # both the current record and the replay byte-for-byte unchanged.
+            normalized = _validate_calib_edits(edits, length)
+
+            version = self._current_version(station, seq)
+            if version is None or version['length'] != length:
+                return False
+
+            # Report success only for an actual byte change relative to the
+            # current logical version (which may already carry older patches
+            # when the pin itself was taken after a prior calibration).
+            changed = False
+            with self._open_version_reader(version) as reader:
+                for offset, data in normalized:
+                    if _read_exact_at(reader, offset, len(data)) != data:
+                        changed = True
+                        break
+            if not changed:
+                return False
+
+            merged_edits = _merge_calib_edits(version['edits'], normalized)
+            new_rid = uuid.uuid4().hex
+            new_meta = dict(meta)
+            new_meta['version'] = CALIB_META_VERSION
+            new_meta['rid'] = new_rid
+            new_meta['calib'] = {
+                'format': CALIB_FORMAT,
+                'base': 'payload.bin',
+                'edits': [
+                    [offset, base64.b64encode(data).decode('ascii')]
+                    for offset, data in merged_edits
+                ],
+            }
+
+            # Atomic commit: fully write+fsync the new metadata in a pid-tagged
+            # .tmp name (reclaimed by open-time sweep if this process is
+            # killed), then atomically replace meta.json.  The embedded patch
+            # is part of that one file, so the rename is the sole commit
+            # point and readers never see a half-calibrated version.
+            meta_tmp = self.tmp_dir / ('.meta-%d-%s.tmp'
+                                       % (os.getpid(), uuid.uuid4().hex))
+            try:
+                with open(meta_tmp, 'w', encoding='utf-8') as handle:
+                    json.dump(new_meta, handle, separators=(',', ':'))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(meta_tmp, meta_path)
+            except BaseException:
+                try:
+                    meta_tmp.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
+            _fsync_directory(record_dir)
+            _fsync_directory(self.records_dir / station)
+            _fsync_directory(self.tmp_dir)
+
+            # Keep this instance's cache consistent with the new version id.
+            # Count and logical byte usage are untouched: length is unchanged.
+            self._records[(station, seq)] = {
+                'payload': str(payload_path),
+                'length': length,
+                'rid': new_rid,
+            }
+            return True
 
     def retire_replay(self, token, seqs):
         """Retire a whole sub-batch of pinned records, atomically per call.
