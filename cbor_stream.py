@@ -118,9 +118,30 @@ REPLAY_TOKEN_PREFIX = 'rp_'
 REPLAY_TOKEN_RE = re.compile(r'^rp_[0-9a-f]{32}\Z')
 LOCK_FILE_NAME = 'archive.lock'
 REPLAYS_DIRNAME = 'replays'
+TICKETS_DIRNAME = 'tickets'
 STAGING_PREFIX = '.staging-'
-TEMP_NAME_RE = re.compile(r'^\.(?:spool|meta)-(\d+)-[0-9a-f]{8,}\.tmp\Z')
+TEMP_NAME_RE = re.compile(
+    r'^\.(?:spool|meta|trec|tstate)-(\d+)-[0-9a-f]{8,}\.tmp\Z')
 STAGING_NAME_RE = re.compile(r'^\.staging-(\d+)-[0-9a-f]{8,}\Z')
+
+# ---------------------------------------------------------------------------
+# Retryable per-station intake tickets (ingest_ticket / confirm_tickets)
+#
+# Each registered station owns a separate, durable 1-based ticket counter that
+# is independent of the frame-level ``seq``.  A ticket is consumed only when
+# its frame is admitted as a brand-new observation; that same commit publishes
+# a receipt naming the observation.  Repeating the ticket while the receipt is
+# unconfirmed replays the original result without touching the source; once
+# confirmed the receipt is discarded and the ticket is permanently expired.
+# Retire gating: an observation admitted through a ticket may only leave the
+# archive via retire_replay after its ticket prefix has been confirmed, so a
+# recorder never releases archive quota before the receipt arrived.
+# ---------------------------------------------------------------------------
+
+TICKETS_STATE_NAME = 'state.json'
+TICKET_RECEIPT_PREFIX = 'r-'
+TICKET_RECEIPT_SUFFIX = '.json'
+TICKET_PENDING_WINDOW = 32
 
 # ---------------------------------------------------------------------------
 # Externally damaged base payloads: isolation and all-or-nothing repair
@@ -208,6 +229,27 @@ def _repair_commit_seam():
     return None
 
 
+def _ticket_publish_seam():
+    """Test seam invoked after a ticket record's payload is placed, before the
+    receipt/metadata publication point.
+
+    Monkeypatched only by the SIGKILL acceptance tests (inside a forked
+    worker) so the parent can kill the writer with certainty while the
+    observation and its receipt are guaranteed to be jointly unpublished.
+    """
+    return None
+
+
+def _ticket_receipt_seam():
+    """Test seam invoked after the receipt rename, before the record metadata
+    rename (the narrow window in which only the receipt is published).
+
+    Used by the crash-recovery tests to prove an orphaned receipt is rebuilt
+    coherently and never replays a phantom acceptance.
+    """
+    return None
+
+
 def _valid_uint_seq(value):
     """True for a Python int representable as a definite CBOR uint."""
     return (isinstance(value, int) and not isinstance(value, bool)
@@ -267,6 +309,10 @@ STATUS_CONFLICT = 'conflict'
 STATUS_FULL = 'full'
 STATUS_ACCEPTED = 'accepted'
 STATUS_DAMAGED = 'damaged'
+# Ticket-only results for ingest_ticket alongside the ordinary statuses.
+STATUS_GAP = 'gap'
+STATUS_WINDOW_FULL = 'window_full'
+STATUS_EXPIRED = 'expired'
 
 _KEY_STATION = b'station'
 _KEY_SEQ = b'seq'
@@ -1084,10 +1130,12 @@ class FramedArchive:
         self.tmp_dir = self.root / '.tmp'
         self.replays_dir = self.root / REPLAYS_DIRNAME
         self.repairs_dir = self.root / REPAIRS_DIRNAME
+        self.tickets_dir = self.root / TICKETS_DIRNAME
         self.records_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.replays_dir.mkdir(parents=True, exist_ok=True)
         self.repairs_dir.mkdir(parents=True, exist_ok=True)
+        self.tickets_dir.mkdir(parents=True, exist_ok=True)
 
         self._roster_path = self.root / 'roster.json'
         self._load_roster(roster)
@@ -1096,6 +1144,10 @@ class FramedArchive:
         self._records = {}
         self._counts = {name: 0 for name in roster}
         self._bytes_used = {name: 0 for name in roster}
+        # Per-instance view of each station's durable ticket state, used to
+        # detect commits made by another archive instance/process without a
+        # full metadata scan on the hot retry path.
+        self._ticket_state_cache = {}
         self._scan()
         # Reclaim artifacts left by processes killed mid-operation.  This is
         # best-effort and only removes files whose creator process is gone,
@@ -1135,12 +1187,24 @@ class FramedArchive:
             # keeps its identity and quota; delivery paths re-verify the hash
             # and raise CorruptPayloadError while it is isolated.
             damaged = not payload_path.is_file()
-            self._records[(station, seq)] = {
+            ticket = meta.get('ticket')
+            if not isinstance(ticket, dict):
+                ticket = None
+            entry = {
                 'payload': str(payload_path),
                 'length': length,
                 'rid': meta.get('rid'),
                 'damaged': damaged,
+                'ticket': None,
             }
+            if isinstance(ticket, dict) and _valid_uint_seq(ticket.get('n', 0)) \
+                    and ticket.get('n', 0) >= 1 and isinstance(
+                        ticket.get('station'), str):
+                entry['ticket'] = {
+                    'n': int(ticket['n']),
+                    'station': ticket['station'],
+                }
+            self._records[(station, seq)] = entry
             self._counts[station] = self._counts.get(station, 0) + 1
             self._bytes_used[station] = self._bytes_used.get(station, 0) + length
 
@@ -1166,12 +1230,22 @@ class FramedArchive:
                     continue
                 payload_path = meta_path.parent / 'payload.bin'
                 damaged = not payload_path.is_file()
-                self._records[(station, seq)] = {
+                ticket = meta.get('ticket')
+                entry = {
                     'payload': str(payload_path),
                     'length': length,
                     'rid': meta.get('rid'),
                     'damaged': damaged,
+                    'ticket': None,
                 }
+                if isinstance(ticket, dict) and _valid_uint_seq(ticket.get('n', 0)) \
+                        and ticket.get('n', 0) >= 1 and isinstance(
+                            ticket.get('station'), str):
+                    entry['ticket'] = {
+                        'n': int(ticket['n']),
+                        'station': ticket['station'],
+                    }
+                self._records[(station, seq)] = entry
                 count += 1
                 used += length
         self._counts[station] = count
@@ -1280,6 +1354,7 @@ class FramedArchive:
             self._sweep_temp_files()
             self._sweep_staging_dirs()
             self._sweep_orphan_record_dirs()
+            self._recover_tickets_locked()
         finally:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1293,6 +1368,7 @@ class FramedArchive:
         self._sweep_temp_files()
         self._sweep_staging_dirs()
         self._sweep_orphan_record_dirs()
+        self._recover_tickets_locked()
 
     # -- ingestion ---------------------------------------------------------
 
@@ -1336,84 +1412,555 @@ class FramedArchive:
         finally:
             spool.cleanup()
 
-    def _admit(self, station, seq, spool):
+    def _admit(self, station, seq, spool, ticket=None):
+        """Admit one fully parsed frame under the commit lock.
+
+        ``ticket`` is ``None`` for an ordinary :meth:`ingest` frame or a
+        validated ``(station, ticket_number)`` pair for :meth:`ingest_ticket`.
+        Only a brand-new ``accepted`` observation consumes a ticket and
+        publishes its receipt, inside the very same commit section.
+        """
         if station not in self._station_set:
             spool.discard()
             return STATUS_UNKNOWN_STATION
 
         with self._write_lock():
-            # Another instance/process may have retired or admitted records.
-            self._refresh_station(station)
-            key = (station, seq)
-            existing = self._records.get(key)
-            if existing is not None:
-                # An externally damaged base takes precedence over every byte
-                # comparison: retransmitting a conforming frame cannot replace
-                # the record, nor does it release the occupied quota.  The
-                # check happens while holding the lock, so it also isolates a
-                # damage observed only at check time.
-                version = self._current_version(station, seq)
-                if version is None or self._base_is_damaged_locked(version):
-                    spool.discard()
-                    return STATUS_DAMAGED
-                same_payload = False
-                if existing['length'] == spool.length:
-                    # Judge against the CURRENT logical version, which may be
-                    # a calibrated overlay over the immutable base file.
-                    spool.close()
-                    if (version is not None
-                            and version['length'] == spool.length
-                            and self._spool_matches_version(spool.path, version)):
-                        same_payload = True
+            return self._admit_locked(station, seq, spool, ticket)
+
+    def _admit_locked(self, station, seq, spool, ticket=None):
+        """Admission core; caller holds the commit lock."""
+        # Another instance/process may have retired or admitted records.
+        self._refresh_station(station)
+        key = (station, seq)
+        existing = self._records.get(key)
+        if existing is not None:
+            # An externally damaged base takes precedence over every byte
+            # comparison: retransmitting a conforming frame cannot replace
+            # the record, nor does it release the occupied quota.  The
+            # check happens while holding the lock, so it also isolates a
+            # damage observed only at check time.
+            version = self._current_version(station, seq)
+            if version is None or self._base_is_damaged_locked(version):
                 spool.discard()
-                return STATUS_DUPLICATE if same_payload else STATUS_CONFLICT
+                return STATUS_DAMAGED
+            same_payload = False
+            if existing['length'] == spool.length:
+                # Judge against the CURRENT logical version, which may be
+                # a calibrated overlay over the immutable base file.
+                spool.close()
+                if (version is not None
+                        and version['length'] == spool.length
+                        and self._spool_matches_version(spool.path, version)):
+                    same_payload = True
+            spool.discard()
+            return STATUS_DUPLICATE if same_payload else STATUS_CONFLICT
 
-            if (self._counts.get(station, 0) >= MAX_RECORDS_PER_STATION or
-                    self._bytes_used.get(station, 0) + spool.length > MAX_STATION_PAYLOAD):
-                spool.discard()
-                return STATUS_FULL
+        if (self._counts.get(station, 0) >= MAX_RECORDS_PER_STATION or
+                self._bytes_used.get(station, 0) + spool.length > MAX_STATION_PAYLOAD):
+            spool.discard()
+            return STATUS_FULL
 
-            record_dir = self.records_dir / station / str(seq)
-            record_dir.mkdir(parents=True, exist_ok=True)
-            payload_path = record_dir / 'payload.bin'
-            spool.adopt(payload_path)
+        record_dir = self.records_dir / station / str(seq)
+        record_dir.mkdir(parents=True, exist_ok=True)
+        payload_path = record_dir / 'payload.bin'
+        spool.adopt(payload_path)
 
-            rid = uuid.uuid4().hex
-            meta = {
-                'version': 2,
-                'station': station,
+        rid = uuid.uuid4().hex
+        meta = {
+            'version': 2,
+            'station': station,
+            'seq': seq,
+            'length': spool.length,
+            'sha256': spool.digest(),
+            'rid': rid,
+        }
+
+        ticket_dir = None
+        receipt_path = None
+        receipt = None
+        if ticket is not None:
+            ticket_station, ticket_number = ticket
+            ticket_dir = self._ticket_dir(ticket_station)
+            ticket_dir.mkdir(parents=True, exist_ok=True)
+            receipt_path = self._receipt_path(ticket_station, ticket_number)
+            receipt = {
+                'format': 'framed-ticket/1',
+                'station': ticket_station,
+                'ticket': ticket_number,
                 'seq': seq,
+                'rid': rid,
                 'length': spool.length,
                 'sha256': spool.digest(),
-                'rid': rid,
             }
-            meta_path = record_dir / 'meta.json'
-            meta_tmp_name = '.meta-%d-%s.tmp' % (os.getpid(), uuid.uuid4().hex)
-            meta_tmp = self.tmp_dir / meta_tmp_name
+            meta['ticket'] = {'station': ticket_station, 'n': ticket_number}
+
+        # Deterministic crash window for the SIGKILL acceptance test: the
+        # payload is placed but neither receipt nor record metadata exists,
+        # so neither observation nor receipt is yet visible anywhere.
+        if ticket is not None:
+            _ticket_publish_seam()
+
+        # Ticket receipts are published first and record metadata second.
+        # A receipt without its record (a process killed between the two
+        # renames) is an orphan that open-time ticket recovery discards,
+        # rebuilding it from the surviving record metadata instead; hence
+        # existing readers and reopened readers only ever see the receipt
+        # and the new observation together or neither at all.
+        if receipt is not None:
+            self._atomic_json_write(ticket_dir, receipt_path, receipt,
+                                    temp_kind='trec')
+            # Narrow crash window in which only the receipt exists; recovery
+            # treats this orphan as an uncommitted ticket.
+            _ticket_receipt_seam()
+
+        meta_path = record_dir / 'meta.json'
+        self._atomic_json_write(record_dir, meta_path, meta,
+                                temp_kind='meta', fsync_tmp_dir=False)
+        _fsync_directory(record_dir)
+        _fsync_directory(self.records_dir / station)
+        _fsync_directory(self.tmp_dir)
+
+        entry = {
+            'payload': str(payload_path),
+            'length': spool.length,
+            'rid': rid,
+        }
+        if ticket is not None:
+            entry['ticket'] = {
+                'station': ticket_station,
+                'n': ticket_number,
+            }
+            # Advance the durable ticket counter in the same commit section.
+            state = self._load_ticket_state_locked(ticket_station)
+            new_state = {
+                'next': max(int(state.get('next', 1)), ticket_number + 1),
+                'confirmed': int(state.get('confirmed', 0)),
+            }
+            self._write_ticket_state_locked(ticket_station, new_state)
+            self._ticket_state_cache[ticket_station] = new_state
+        else:
+            entry['ticket'] = None
+        self._records[key] = entry
+        self._counts[station] = self._counts.get(station, 0) + 1
+        self._bytes_used[station] = self._bytes_used.get(station, 0) + spool.length
+        return STATUS_ACCEPTED
+
+    def _atomic_json_write(self, directory, destination, payload,
+                           temp_kind='meta', fsync_tmp_dir=True):
+        """Write JSON into a pid-tagged temp file, fsync it, rename atomically."""
+        meta_tmp = self.tmp_dir / ('.%s-%d-%s.tmp'
+                                   % (temp_kind, os.getpid(), uuid.uuid4().hex))
+        try:
+            with open(meta_tmp, 'w', encoding='utf-8') as handle:
+                json.dump(payload, handle, separators=(',', ':'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(meta_tmp, destination)
+        except BaseException:
             try:
-                with open(meta_tmp, 'w', encoding='utf-8') as handle:
-                    json.dump(meta, handle, separators=(',', ':'))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(meta_tmp, meta_path)
-            except BaseException:
-                try:
-                    meta_tmp.unlink()
-                except FileNotFoundError:
-                    pass
-                raise
-            _fsync_directory(record_dir)
-            _fsync_directory(self.records_dir / station)
+                meta_tmp.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        _fsync_directory(directory)
+        if fsync_tmp_dir:
             _fsync_directory(self.tmp_dir)
 
-            self._records[key] = {
-                'payload': str(payload_path),
-                'length': spool.length,
-                'rid': rid,
+    # -- per-station intake tickets / receipts -----------------------------
+
+    def _ticket_dir(self, station):
+        return self.tickets_dir / station
+
+    def _ticket_state_path(self, station):
+        return self._ticket_dir(station) / TICKETS_STATE_NAME
+
+    def _receipt_path(self, station, ticket_number):
+        return (self._ticket_dir(station)
+                / ('%s%d%s' % (TICKET_RECEIPT_PREFIX, ticket_number,
+                               TICKET_RECEIPT_SUFFIX)))
+
+    @staticmethod
+    def _valid_ticket_number(value):
+        """Ticket numbers are 1-based unsigned 64-bit integers."""
+        return (isinstance(value, int) and not isinstance(value, bool)
+                and 1 <= value <= UINT64_MAX)
+
+    def _load_ticket_state_locked(self, station):
+        """Read one station's durable ticket state; a missing file is epoch 0.
+
+        Caller holds the commit lock, so the view is coherent with the
+        cross-process commit serialized by ``archive.lock``.
+        """
+        path = self._ticket_state_path(station)
+        state = {'next': 1, 'confirmed': 0}
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                data = json.load(handle)
+            nxt = int(data['next'])
+            confirmed = int(data['confirmed'])
+        except (OSError, ValueError, KeyError, TypeError):
+            return state
+        if nxt >= 1 and 0 <= confirmed <= nxt - 1:
+            state['next'] = nxt
+            state['confirmed'] = confirmed
+        return state
+
+    def _write_ticket_state_locked(self, station, state):
+        """Atomically replace one station's ticket state and fsync it."""
+        ticket_dir = self._ticket_dir(station)
+        ticket_dir.mkdir(parents=True, exist_ok=True)
+        self._atomic_json_write(ticket_dir, self._ticket_state_path(station),
+                                state, temp_kind='tstate')
+
+    def _load_receipt_locked(self, station, ticket_number):
+        """Return the durable receipt dict for a pending ticket, else None.
+
+        This only validates the receipt file itself; callers deciding whether
+        the receipt represents a live admission additionally use
+        :meth:`_load_backed_receipt_locked` so a receipt whose observation
+        never committed (or whose seq was reused by an ordinary ingest) can
+        never replay a phantom acceptance.
+        """
+        path = self._receipt_path(station, ticket_number)
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                receipt = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(receipt, dict):
+            return None
+        if receipt.get('station') != station or receipt.get('ticket') != ticket_number:
+            return None
+        if not _valid_uint_seq(receipt.get('seq')) or not isinstance(
+                receipt.get('rid'), str):
+            return None
+        return receipt
+
+    def _receipt_record_backs_ticket_locked(self, receipt):
+        """Whether the receipt's observation still carries this ticket marker.
+
+        The bidirectional check (receipt -> record meta -> same ticket number)
+        rejects a kill-time orphan receipt whose seq directory was later
+        recreated by an ordinary ingest reusing the seq.
+        """
+        station = receipt['station']
+        meta_path = (self.records_dir / station
+                     / str(receipt['seq']) / 'meta.json')
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as handle:
+                meta = json.load(handle)
+        except (OSError, ValueError):
+            return False
+        if int(meta.get('seq', -1)) != int(receipt['seq']):
+            return False
+        marker = meta.get('ticket')
+        return (isinstance(marker, dict)
+                and marker.get('station') == station
+                and marker.get('n') == receipt['ticket'])
+
+    def _load_backed_receipt_locked(self, station, ticket_number):
+        """Return the receipt only when its observation really committed it."""
+        receipt = self._load_receipt_locked(station, ticket_number)
+        if receipt is None:
+            return None
+        if not self._receipt_record_backs_ticket_locked(receipt):
+            return None
+        return receipt
+
+    def _pending_receipt_numbers_locked(self, station):
+        """The unconfirmed receipt numbers currently published for a station."""
+        ticket_dir = self._ticket_dir(station)
+        numbers = []
+        if not ticket_dir.is_dir():
+            return numbers
+        prefix_len = len(TICKET_RECEIPT_PREFIX)
+        suffix_len = len(TICKET_RECEIPT_SUFFIX)
+        for child in ticket_dir.iterdir():
+            name = child.name
+            if not (name.startswith(TICKET_RECEIPT_PREFIX)
+                    and name.endswith(TICKET_RECEIPT_SUFFIX)):
+                continue
+            try:
+                number = int(name[prefix_len:-suffix_len])
+            except ValueError:
+                continue
+            if self._valid_ticket_number(number):
+                numbers.append(number)
+        return numbers
+
+    def _recover_tickets_locked(self):
+        """Rebuild ticket state/receipts for every roster station.
+
+        Used by open-time recovery (which already scans all records) and by
+        end_replay sweeps.  The hot ticket path calls the cheaper
+        :meth:`_sync_ticket_station_locked` instead.  Caller holds the lock.
+        """
+        if not self.tickets_dir.is_dir():
+            return
+        for station in self._roster:
+            if self._ticket_dir(station).is_dir():
+                self._rebuild_ticket_station_locked(station)
+
+    def _rebuild_ticket_station_locked(self, station):
+        """Rebuild one station's ticket state from authoritative record metas.
+
+        The record metadata is the authoritative source of consumed tickets.
+        A receipt whose observation never published (the writer was killed
+        between the two atomic renames) is discarded; a missing receipt for a
+        surviving ticket record is republished.  The confirmed prefix is the
+        maximum high-water mark still backed by the state file, capped at the
+        last consumed ticket.  Caller holds the commit lock.
+        """
+        ticket_dir = self._ticket_dir(station)
+        if not ticket_dir.is_dir():
+            # A station that never used tickets stays at the epoch state.
+            self._ticket_state_cache[station] = {'next': 1, 'confirmed': 0}
+            return
+
+        # Surviving ticket records: ticket number -> receipt descriptor.
+        consumed = {}
+        for (rec_station, seq), entry in self._records.items():
+            if rec_station != station:
+                continue
+            ticket = entry.get('ticket')
+            if not isinstance(ticket, dict):
+                continue
+            number = ticket.get('n')
+            if not self._valid_ticket_number(number):
+                continue
+            version = self._current_version(station, seq)
+            if version is None:
+                continue
+            consumed[number] = {
+                'station': station,
+                'ticket': number,
+                'seq': seq,
+                'rid': version['rid'],
+                'length': version['length'],
+                'sha256': version['sha256'],
             }
-            self._counts[station] = self._counts.get(station, 0) + 1
-            self._bytes_used[station] = self._bytes_used.get(station, 0) + spool.length
-            return STATUS_ACCEPTED
+
+        last_consumed = max(consumed, default=0)
+        state = self._load_ticket_state_locked(station)
+        # The confirmed high-water mark is durable and monotonic.  A retired
+        # ticket record does not undo a confirmation, so the mark is never
+        # truncated at the surviving records; only the state file can move it.
+        confirmed = int(state.get('confirmed', 0))
+        next_ticket = max(int(state.get('next', 1)), last_consumed + 1)
+        changed = (state.get('next') != next_ticket
+                   or state.get('confirmed') != confirmed)
+
+        on_disk = set(self._pending_receipt_numbers_locked(station))
+        expected = {number for number in consumed if number > confirmed}
+
+        # Drop orphan receipts (no matching observation) and every receipt
+        # inside the confirmed prefix (confirmations discard them).
+        for number in sorted(on_disk - expected):
+            try:
+                (self._receipt_path(station, number)).unlink()
+            except FileNotFoundError:
+                pass
+            changed = True
+        # Republish receipts whose record committed but whose receipt
+        # rename did not survive the kill.
+        for number in sorted(expected - on_disk):
+            self._atomic_json_write(
+                ticket_dir, self._receipt_path(station, number),
+                consumed[number], temp_kind='trec')
+            changed = True
+
+        new_state = {'next': next_ticket, 'confirmed': confirmed}
+        if changed:
+            self._write_ticket_state_locked(station, new_state)
+        self._ticket_state_cache[station] = new_state
+        _fsync_directory(ticket_dir)
+
+    def _sync_ticket_station_locked(self, station):
+        """Return the current ticket state, reconciling cross-process commits.
+
+        The cheap hot path reads only the small state file and directory
+        entries.  A full metadata-backed rebuild happens only when the
+        durable state differs from this instance's cached view (another
+        process committed or confirmed tickets) or an orphaned receipt
+        (writer killed mid-commit) is detected, so a plain retry of a
+        pending ticket never reads observation-sized bytes.  Caller holds
+        the commit lock.
+        """
+        state = self._load_ticket_state_locked(station)
+        cached = self._ticket_state_cache.get(station)
+        if cached != state:
+            self._refresh_station(station)
+            self._rebuild_ticket_station_locked(station)
+            return self._ticket_state_cache[station]
+
+        # Same counter view: prove every pending receipt still names a
+        # surviving committed observation that carries this ticket marker.
+        # A missing record or a reused seq means another process was killed
+        # between the receipt and the metadata rename (or the seq was reused
+        # by an ordinary ingest); a receipt at or beyond the cached counter
+        # means the state-file rename did not survive a kill.  Any of those
+        # rebuilds from the authoritative metas.
+        next_ticket = int(state['next'])
+        for number in self._pending_receipt_numbers_locked(station):
+            receipt = self._load_receipt_locked(station, number)
+            if receipt is None or not self._receipt_record_backs_ticket_locked(
+                    receipt) or number >= next_ticket:
+                self._refresh_station(station)
+                self._rebuild_ticket_station_locked(station)
+                return self._ticket_state_cache[station]
+        return state
+
+    def ingest_ticket(self, station, ticket, source):
+        """Deliver one frame under a retryable per-station intake ticket.
+
+        Returns ``(status, seq_or_none)``.  Ticket numbers are assigned
+        per station from 1 independently of the frame ``seq``.  A ticket that
+        already succeeded returns the original admission result while its
+        receipt is unconfirmed (``('accepted', seq)``) and ``('expired',
+        None)`` once confirmed.  Skipping the next ticket gives
+        ``('gap', None)``; a next ticket while 32 receipts are already
+        pending gives ``('window_full', None)``.  These cases never read
+        ``source``.  Raises :class:`ValueError` for a bad station or ticket.
+
+        The next ticket consumes exactly one existing-format frame from the
+        short-reading, non-rereadable ``source`` without reading ahead.  A
+        frame naming another station is ``invalid``; a missing or physically
+        truncated frame raises :class:`DecodeError`.  All other admission
+        rules match :meth:`ingest`; only a brand-new ``accepted`` observation
+        consumes the ticket and creates a receipt.
+        """
+        if station not in self._station_set:
+            raise ValueError('station is not registered: %r' % (station,))
+        if not self._valid_ticket_number(ticket):
+            raise ValueError('ticket must be an unsigned 64-bit integer >= 1')
+
+        # Locked pre-check: old tickets and ordering take precedence and must
+        # never touch the source.  The lock is released while reading so a
+        # blocked ticket source cannot stall an ordinary ingest.
+        with self._write_lock():
+            state = self._sync_ticket_station_locked(station)
+            next_ticket = int(state['next'])
+            confirmed = int(state['confirmed'])
+            if ticket <= confirmed:
+                return STATUS_EXPIRED, None
+            receipt = self._load_backed_receipt_locked(station, ticket)
+            if receipt is not None:
+                return STATUS_ACCEPTED, int(receipt['seq'])
+            if ticket < next_ticket:
+                # Consumed without a live receipt and not confirmed: it is a
+                # permanently closed historical ticket.
+                return STATUS_EXPIRED, None
+            if ticket > next_ticket:
+                return STATUS_GAP, None
+            pending = [number for number
+                       in self._pending_receipt_numbers_locked(station)
+                       if number > confirmed]
+            if len(pending) >= TICKET_PENDING_WINDOW:
+                return STATUS_WINDOW_FULL, None
+
+        # Exactly the next ticket: consume one frame without holding the lock.
+        header = _read_frame_header(source)
+        if header is None:
+            raise DecodeError('ticket frame is missing')
+        length = int.from_bytes(header, 'big')
+        if length < 1 or length > MAX_FRAME_BODY:
+            raise DecodeError('frame body length out of range')
+
+        reader = _BodyReader(source, length)
+        spool = _Spool(self.tmp_dir)
+        try:
+            try:
+                frame_station, seq = _parse_frame_body(reader, spool)
+            except _InvalidBody:
+                reader.drain()
+                return STATUS_INVALID, None
+            if frame_station != station:
+                # The complete frame has already been consumed; never read
+                # beyond it and never charge a frame of another station to
+                # this station's ticket.
+                spool.discard()
+                return STATUS_INVALID, None
+
+            # Re-validate every ordering decision at commit time: another
+            # thread/process sharing this root may have used the ticket,
+            # confirmed a prefix or filled the pending window while the
+            # source was blocked.  At most one admission can win per ticket.
+            with self._write_lock():
+                state = self._sync_ticket_station_locked(station)
+                next_ticket = int(state['next'])
+                confirmed = int(state['confirmed'])
+                if ticket <= confirmed:
+                    spool.discard()
+                    return STATUS_EXPIRED, None
+                receipt = self._load_backed_receipt_locked(station, ticket)
+                if receipt is not None:
+                    spool.discard()
+                    return STATUS_ACCEPTED, int(receipt['seq'])
+                if ticket < next_ticket:
+                    spool.discard()
+                    return STATUS_EXPIRED, None
+                if ticket > next_ticket:
+                    spool.discard()
+                    return STATUS_GAP, None
+                pending = [number for number
+                           in self._pending_receipt_numbers_locked(station)
+                           if number > confirmed]
+                if len(pending) >= TICKET_PENDING_WINDOW:
+                    spool.discard()
+                    return STATUS_WINDOW_FULL, None
+
+                status = self._admit_locked(
+                    station, seq, spool, (station, ticket))
+                if status == STATUS_ACCEPTED:
+                    published = self._load_backed_receipt_locked(station, ticket)
+                    if published is None:  # pragma: no cover - defensive
+                        raise RuntimeError(
+                            'ticket %d receipt missing after admission' % ticket)
+                    return STATUS_ACCEPTED, int(published['seq'])
+                return status, None
+        finally:
+            spool.cleanup()
+
+    def confirm_tickets(self, station, through):
+        """Acknowledge receipt of the complete ticket prefix through ``through``.
+
+        Returns ``True`` when ``through`` does not pass the last received
+        (consumed) ticket; prefix acknowledgements and repeats are idempotent.
+        Returns ``False`` (with the prior state untouched) when ``through``
+        names a ticket that has never been received.  ``through`` may be 0.
+        Confirmed receipts are discarded and confirmed ticket numbers can
+        never be admitted again.  Raises :class:`ValueError` for an
+        unregistered station or an out-of-range parameter.
+        """
+        if station not in self._station_set:
+            raise ValueError('station is not registered: %r' % (station,))
+        if not (isinstance(through, int) and not isinstance(through, bool)
+                and 0 <= through <= UINT64_MAX):
+            raise ValueError('through must be an unsigned 64-bit integer')
+
+        with self._write_lock():
+            state = self._sync_ticket_station_locked(station)
+            last_received = int(state['next']) - 1
+            if through > last_received:
+                return False
+            if through <= int(state['confirmed']):
+                # Idempotent repeat confirmation; the state is unchanged.
+                return True
+
+            for number in range(int(state['confirmed']) + 1, through + 1):
+                receipt_path = self._receipt_path(station, number)
+                try:
+                    receipt_path.unlink()
+                except FileNotFoundError:
+                    pass
+            new_state = {
+                'next': int(state['next']),
+                'confirmed': through,
+            }
+            self._write_ticket_state_locked(station, new_state)
+            self._ticket_state_cache[station] = new_state
+            _fsync_directory(self._ticket_dir(station))
+            return True
 
     # -- export ------------------------------------------------------------
 
@@ -2258,10 +2805,16 @@ class FramedArchive:
 
             # Keep this instance's cache consistent with the new version id.
             # Count and logical byte usage are untouched: length is unchanged.
+            previous = self._records.get((station, seq), {})
             self._records[(station, seq)] = {
                 'payload': str(payload_path),
                 'length': length,
                 'rid': new_rid,
+                'damaged': previous.get('damaged', False),
+                # A calibration rewrites the metadata but keeps the intake
+                # ticket marker, so the retire gate and crash recovery view
+                # stay accurate.
+                'ticket': previous.get('ticket'),
             }
             return True
 
@@ -2298,6 +2851,9 @@ class FramedArchive:
             # removed the batch between the load and acquiring the lock.
             if self._load_replay(token) is None:
                 return False
+            # Ticket-confirmed high-water mark for the batch's station.
+            ticket_state = self._sync_ticket_station_locked(station)
+            confirmed_through = int(ticket_state['confirmed'])
 
             plan = []
             for seq in requested:
@@ -2317,6 +2873,18 @@ class FramedArchive:
                     return False
                 if not payload_path.is_file():
                     return False
+                # An observation admitted through an intake ticket may only be
+                # retired once its receipt prefix has been confirmed, so the
+                # recorder cannot release archive quota before the receipt
+                # arrived.  Ordinary ingest records carry no ticket and keep
+                # their original retirement eligibility.
+                ticket_info = current_meta.get('ticket')
+                if isinstance(ticket_info, dict) \
+                        and ticket_info.get('station') == station:
+                    ticket_number = ticket_info.get('n')
+                    if not self._valid_ticket_number(ticket_number) \
+                            or int(ticket_number) > confirmed_through:
+                        return False
                 # Version identity is the per-admission rid, never the bytes:
                 # a re-ingested record with identical payload is a new record.
                 if current_rid != entry.get('rid'):
