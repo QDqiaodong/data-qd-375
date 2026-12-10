@@ -25,6 +25,18 @@ class DecodeError(ValueError):
     pass
 
 
+class CorruptPayloadError(Exception):
+    """A stored base payload no longer matches its committed SHA-256.
+
+    Raised by the observation delivery paths (``copy_payload``,
+    ``copy_replay`` and ``pack_observation``) once the damaged base has been
+    isolated: the receiver never receives a byte of the defective copy.
+    Even damage completely covered by a calibration overlay raises this,
+    because an old replay pinned to the same base inode would deliver the
+    wrong bytes.
+    """
+
+
 class Record:
     def __init__(self, source):
         self.source = source
@@ -110,6 +122,27 @@ STAGING_PREFIX = '.staging-'
 TEMP_NAME_RE = re.compile(r'^\.(?:spool|meta)-(\d+)-[0-9a-f]{8,}\.tmp\Z')
 STAGING_NAME_RE = re.compile(r'^\.staging-(\d+)-[0-9a-f]{8,}\Z')
 
+# ---------------------------------------------------------------------------
+# Externally damaged base payloads: isolation and all-or-nothing repair
+#
+# A payload.bin (or replay pin) whose bytes changed or which was truncated
+# after its commit fails its metadata SHA-256 check.  The damaged copy is
+# quarantined in place (the serving path replaced by a ``.quarantine-*``
+# sibling) so no delivery path can ever stream it, while the record keeps
+# its identity, calibration, rid and station quota.  repair_payload then
+# restores every quarantined copy of one station/seq through a prepared,
+# crash-atomic two-phase transaction directory under ``repairs``.
+# ---------------------------------------------------------------------------
+
+QUARANTINE_PREFIX = '.quarantine-'
+REPAIRS_DIRNAME = 'repairs'
+REPAIR_TXN_PREFIX = '.txn-'
+REPAIR_TXN_NAME_RE = re.compile(r'^\.txn-(\d+)-[0-9a-f]{8,}\Z')
+REPAIR_PLAN_NAME = 'plan.json'
+REPAIR_STAGE_NAME = 'payload.bin'
+REPAIR_STATE_PREPARED = 'prepared'
+REPAIR_STATE_COMMITTED = 'committed'
+
 # Calibration edits are small in-place byte ranges over an existing version:
 # at most 16 segments whose replacement bytes total at most 128 KiB.  The
 # calibrated current version is stored as the immutable original payload
@@ -164,6 +197,15 @@ def _root_rlock(root):
             rlock = threading.RLock()
             _ROOT_RLOCKS[key] = rlock
         return rlock
+
+
+def _repair_commit_seam():
+    """Test seam invoked at the narrow crash window inside a repair commit.
+
+    Production code never overrides this; tests monkeypatch it (in a forked
+    worker) to block so the parent can deliver SIGKILL with certainty.
+    """
+    return None
 
 
 def _valid_uint_seq(value):
@@ -224,6 +266,7 @@ STATUS_DUPLICATE = 'duplicate'
 STATUS_CONFLICT = 'conflict'
 STATUS_FULL = 'full'
 STATUS_ACCEPTED = 'accepted'
+STATUS_DAMAGED = 'damaged'
 
 _KEY_STATION = b'station'
 _KEY_SEQ = b'seq'
@@ -1040,9 +1083,11 @@ class FramedArchive:
         self.records_dir = self.root / 'records'
         self.tmp_dir = self.root / '.tmp'
         self.replays_dir = self.root / REPLAYS_DIRNAME
+        self.repairs_dir = self.root / REPAIRS_DIRNAME
         self.records_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.replays_dir.mkdir(parents=True, exist_ok=True)
+        self.repairs_dir.mkdir(parents=True, exist_ok=True)
 
         self._roster_path = self.root / 'roster.json'
         self._load_roster(roster)
@@ -1086,12 +1131,15 @@ class FramedArchive:
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             payload_path = meta_path.parent / 'payload.bin'
-            if not payload_path.is_file():
-                continue
+            # A record whose base is quarantined away (serving path absent)
+            # keeps its identity and quota; delivery paths re-verify the hash
+            # and raise CorruptPayloadError while it is isolated.
+            damaged = not payload_path.is_file()
             self._records[(station, seq)] = {
                 'payload': str(payload_path),
                 'length': length,
                 'rid': meta.get('rid'),
+                'damaged': damaged,
             }
             self._counts[station] = self._counts.get(station, 0) + 1
             self._bytes_used[station] = self._bytes_used.get(station, 0) + length
@@ -1117,12 +1165,12 @@ class FramedArchive:
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
                 payload_path = meta_path.parent / 'payload.bin'
-                if not payload_path.is_file():
-                    continue
+                damaged = not payload_path.is_file()
                 self._records[(station, seq)] = {
                     'payload': str(payload_path),
                     'length': length,
                     'rid': meta.get('rid'),
+                    'damaged': damaged,
                 }
                 count += 1
                 used += length
@@ -1228,6 +1276,7 @@ class FramedArchive:
             # A commit is in flight elsewhere; leave every artifact alone.
             return
         try:
+            self._recover_repair_txns_locked()
             self._sweep_temp_files()
             self._sweep_staging_dirs()
             self._sweep_orphan_record_dirs()
@@ -1240,6 +1289,7 @@ class FramedArchive:
 
     def _recover_locked(self):
         """Recovery while the caller already holds ``_write_lock``."""
+        self._recover_repair_txns_locked()
         self._sweep_temp_files()
         self._sweep_staging_dirs()
         self._sweep_orphan_record_dirs()
@@ -1297,12 +1347,20 @@ class FramedArchive:
             key = (station, seq)
             existing = self._records.get(key)
             if existing is not None:
+                # An externally damaged base takes precedence over every byte
+                # comparison: retransmitting a conforming frame cannot replace
+                # the record, nor does it release the occupied quota.  The
+                # check happens while holding the lock, so it also isolates a
+                # damage observed only at check time.
+                version = self._current_version(station, seq)
+                if version is None or self._base_is_damaged_locked(version):
+                    spool.discard()
+                    return STATUS_DAMAGED
                 same_payload = False
                 if existing['length'] == spool.length:
                     # Judge against the CURRENT logical version, which may be
                     # a calibrated overlay over the immutable base file.
                     spool.close()
-                    version = self._current_version(station, seq)
                     if (version is not None
                             and version['length'] == spool.length
                             and self._spool_matches_version(spool.path, version)):
@@ -1365,9 +1423,12 @@ class FramedArchive:
         Resolved from disk on every call so an archive opened before another
         process/thread retired, re-ingested or calibrated a record immediately
         observes the committed state.  Returns a descriptor dict with the
-        logical length, current ``rid``, the immutable base payload path and the
-        sorted in-place edit map (empty for an ordinary ingested record);
-        returns ``None`` when the identity is absent or its commit incomplete.
+        logical length, current ``rid``, the immutable base payload path, its
+        committed original SHA-256 and the sorted in-place edit map (empty for
+        an ordinary ingested record); returns ``None`` when the identity is
+        absent or its commit incomplete.  The descriptor's ``damaged`` flag
+        reflects a quarantined/missing base but byte-level verification is the
+        job of the delivery paths.
         """
         record_dir = self.records_dir / station / str(seq)
         meta_path = record_dir / 'meta.json'
@@ -1378,8 +1439,6 @@ class FramedArchive:
             length = int(meta['length'])
         except (OSError, ValueError, KeyError, TypeError):
             return None
-        if not payload_path.is_file():
-            return None
         edits = ()
         calib = meta.get('calib')
         if isinstance(calib, dict):
@@ -1387,16 +1446,203 @@ class FramedArchive:
                 edits = _decode_calib_edits(calib.get('edits', ()))
             except (ValueError, TypeError):
                 return None
+        sha256 = meta.get('sha256')
+        if not isinstance(sha256, str):
+            sha256 = None
+        damaged = not payload_path.is_file()
         return {
             'station': station,
             'seq': seq,
             'length': length,
             'rid': meta.get('rid'),
+            'sha256': sha256,
             'meta': meta,
             'record_dir': record_dir,
             'base_path': str(payload_path),
             'edits': edits,
+            'damaged': damaged,
         }
+
+    # -- externally damaged base payloads ----------------------------------
+
+    @staticmethod
+    def _has_quarantine(directory):
+        """Whether ``directory`` holds an isolated damaged payload copy."""
+        try:
+            return any(child.name.startswith(QUARANTINE_PREFIX)
+                       for child in Path(directory).iterdir())
+        except OSError:
+            return False
+
+    @staticmethod
+    def _quarantine_path(path):
+        return path.with_name(QUARANTINE_PREFIX + uuid.uuid4().hex)
+
+    @staticmethod
+    def _file_matches_digest(path, length, digest_hex):
+        """Stream-verify a regular file against its committed length/hash.
+
+        All bytes flow through bounded 64 KiB blocks; nothing payload-sized is
+        ever assembled in Python memory.
+        """
+        try:
+            if not Path(path).is_file() or os.path.getsize(path) != length:
+                return False
+            if not isinstance(digest_hex, str):
+                return False
+            hasher = hashlib.sha256()
+            with open(path, 'rb') as handle:
+                while True:
+                    block = handle.read(STREAM_CHUNK)
+                    if not block:
+                        break
+                    hasher.update(block)
+            return hmac.compare_digest(hasher.hexdigest(), digest_hex)
+        except OSError:
+            return False
+
+    def _isolate_path_locked(self, path):
+        """Move a verified-bad payload copy out of the serving path.
+
+        Caller must hold the commit lock.  The quarantine sibling stays next
+        to the record/pin it belongs to; metadata, identity and quota are
+        untouched.
+        """
+        path = Path(path)
+        quarantine = self._quarantine_path(path)
+        try:
+            os.replace(str(path), str(quarantine))
+        except FileNotFoundError:
+            # Another repair already moved/replaced it.
+            return
+        parent = path.parent
+        _fsync_directory(parent)
+
+    def _inode_names_locked(self, probe_path):
+        """Every serving path naming ``probe_path``'s inode.
+
+        A damaged base may be shared by the record directory and several
+        active replay pin directories through hard links; isolating the bytes
+        means re-pointing every one of those names.
+        """
+        probe = Path(probe_path)
+        try:
+            st = probe.stat()
+        except OSError:
+            return [probe]
+        key = (st.st_dev, st.st_ino)
+        names = [probe]
+        if self.replays_dir.is_dir():
+            for token_dir in sorted(self.replays_dir.iterdir()):
+                if not token_dir.is_dir() or not token_dir.name.startswith(
+                        REPLAY_TOKEN_PREFIX):
+                    continue
+                payloads = token_dir / 'payloads'
+                if not payloads.is_dir():
+                    continue
+                for candidate in payloads.iterdir():
+                    try:
+                        cst = candidate.stat()
+                    except OSError:
+                        continue
+                    if (cst.st_dev, cst.st_ino) == key:
+                        names.append(candidate)
+        return names
+
+    def _isolate_inode_locked(self, probe_path):
+        """Quarantine every serving name that points at one damaged inode."""
+        for path in self._inode_names_locked(probe_path):
+            if path.is_file():
+                self._isolate_path_locked(path)
+
+    def _has_pending_repair(self):
+        """Whether an interrupted repair transaction directory is visible."""
+        if not self.repairs_dir.is_dir():
+            return False
+        try:
+            return any(
+                entry.name.startswith(REPAIR_TXN_PREFIX)
+                for entry in self.repairs_dir.iterdir())
+        except OSError:
+            return False
+
+    def _base_is_damaged_locked(self, version):
+        """Check (and isolate) a current record base; caller holds the lock."""
+        if self._has_pending_repair():
+            self._recover_repair_txns_locked()
+        path = Path(version['base_path'])
+        if not path.is_file():
+            return True
+        if self._file_matches_digest(path, version['length'],
+                                     version['sha256']):
+            return False
+        self._isolate_inode_locked(path)
+        return True
+
+    def _base_is_damaged(self, version):
+        """Check (and isolate) a current record base.
+
+        The byte-level verification runs lock-free (stored bases are
+        immutable files, replaced only by rename), so a healthy 8 MiB read
+        never stalls an ingest; the commit lock is taken only to resolve an
+        interrupted repair or to quarantine a proven-bad copy.
+        """
+        if self._has_pending_repair():
+            with self._write_lock():
+                self._recover_repair_txns_locked()
+        path = Path(version['base_path'])
+        if not path.is_file():
+            return True
+        if self._file_matches_digest(path, version['length'],
+                                     version['sha256']):
+            return False
+        with self._write_lock():
+            return self._base_is_damaged_locked(version)
+
+    def _pin_is_damaged_locked(self, pin_path, entry):
+        """Check (and isolate) a replay pin; caller holds the lock."""
+        if self._has_pending_repair():
+            self._recover_repair_txns_locked()
+        pin_path = Path(pin_path)
+        if not pin_path.is_file():
+            return True
+        length = entry.get('length')
+        digest_hex = entry.get('sha256')
+        if not isinstance(length, int):
+            return True
+        if self._file_matches_digest(pin_path, length, digest_hex):
+            return False
+        self._isolate_inode_locked(pin_path)
+        return True
+
+    def _pin_is_damaged(self, pin_path, entry):
+        """Check (and isolate) a replay pin without holding the lock to read."""
+        if self._has_pending_repair():
+            with self._write_lock():
+                self._recover_repair_txns_locked()
+        pin_path = Path(pin_path)
+        if not pin_path.is_file():
+            return True
+        length = entry.get('length')
+        if not isinstance(length, int):
+            return True
+        if self._file_matches_digest(pin_path, length, entry.get('sha256')):
+            return False
+        with self._write_lock():
+            return self._pin_is_damaged_locked(pin_path, entry)
+
+    @staticmethod
+    def _meta_signature(meta):
+        """Version identity of a record metadata for repair-time change tests."""
+        if not isinstance(meta, dict):
+            return None
+        calib = meta.get('calib')
+        calib_sig = None
+        if isinstance(calib, dict):
+            edits = calib.get('edits')
+            calib_sig = json.dumps(edits, sort_keys=True,
+                                   separators=(',', ':'))
+        return meta.get('rid'), int(meta['length']), meta.get('sha256'), calib_sig
 
     def _current_payload_path(self, station, seq):
         """Locate the durable base payload for an identity.
@@ -1447,10 +1693,19 @@ class FramedArchive:
         its immutable base plus its committed edit map.  Returns ``True`` when
         the record exists and the payload was copied, ``False`` (without
         writing anything) when the identity is unknown.
+
+        When the immutable base has been externally damaged (byte changes or
+        truncation, even if every damaged range is covered by the calibration
+        overlay) the copy is quarantined and :class:`CorruptPayloadError` is
+        raised before a single byte reaches ``sink``.
         """
         version = self._current_version(station, seq)
         if version is None:
             return False
+        if self._base_is_damaged(version):
+            raise CorruptPayloadError(
+                'base payload for %r seq %s is damaged and isolated'
+                % (station, seq))
         try:
             reader = self._open_version_reader(version)
         except OSError:
@@ -1490,6 +1745,12 @@ class FramedArchive:
         version = self._current_version(station, seq)
         if version is None:
             return None
+        # A damaged base (even one fully masked by the calibration overlay) is
+        # isolated and rejected before any of the three receivers is opened.
+        if self._base_is_damaged(version):
+            raise CorruptPayloadError(
+                'base payload for %r seq %s is damaged and isolated'
+                % (station, seq))
 
         try:
             target_list = list(targets)
@@ -1739,6 +2000,17 @@ class FramedArchive:
                     batch.append((seq, meta_path, meta, payload_path))
             batch.sort(key=lambda item: item[0])
 
+            # Verify every base before mutating anything: a damaged record
+            # (even one whose bad bytes are fully covered by a calibration
+            # overlay) is isolated and aborts the begin with no metadata
+            # changes, no staging directory and no pins.
+            for seq, _meta_path, _meta, _payload_path in batch:
+                if self._base_is_damaged_locked(
+                        self._current_version(station, seq)):
+                    raise CorruptPayloadError(
+                        'base payload for %r seq %s is damaged and isolated'
+                        % (station, seq))
+
             token = REPLAY_TOKEN_PREFIX + secrets.token_hex(16)
             staging_name = STAGING_PREFIX + '%d-%s' % (os.getpid(), uuid.uuid4().hex)
             staging_dir = self.replays_dir / staging_name
@@ -1808,6 +2080,10 @@ class FramedArchive:
         without writing to ``sink``.  Plain pins stream the hard-linked/copied
         pin file directly; a pin taken after a calibration reconstructs the
         pinned calibrated version from the base pin plus the batch edit map.
+
+        A pinned base that has been externally damaged (or truncated away) is
+        quarantined and raises :class:`CorruptPayloadError` before any sink
+        write, including damage completely covered by a calibration overlay.
         """
         doc = self._load_replay(token)
         if doc is None or not _valid_uint_seq(seq):
@@ -1817,8 +2093,13 @@ class FramedArchive:
             return False
         token_dir = self._replay_token_dir(token)
         pin_path = token_dir / entry['pin']
-        if not pin_path.is_file():
-            return False
+
+        # The batch document is valid and names this pin, so a missing or
+        # quarantined pin file is external damage rather than an unknown token.
+        if self._pin_is_damaged(pin_path, entry):
+            raise CorruptPayloadError(
+                'replay %s seq %s pin is damaged and isolated'
+                % (token, seq))
 
         overlay = entry.get('overlay_edits')
         if isinstance(overlay, list) and overlay:
@@ -1905,6 +2186,13 @@ class FramedArchive:
             if not payload_path.is_file():
                 # The current observation has been retired (record dir gone).
                 return False
+            version = self._current_version(station, seq)
+            if version is None or version['length'] != length:
+                return False
+            if self._base_is_damaged_locked(version):
+                # A damaged base cannot be calibrated: it is isolated and the
+                # replay/record are left byte-for-byte unchanged.
+                return False
 
             pinned_rid = live_entry.get('rid')
             if not isinstance(pinned_rid, str) or current_rid != pinned_rid:
@@ -1918,10 +2206,6 @@ class FramedArchive:
             # enforce every edit-detail rule; a ValueError here must leave
             # both the current record and the replay byte-for-byte unchanged.
             normalized = _validate_calib_edits(edits, length)
-
-            version = self._current_version(station, seq)
-            if version is None or version['length'] != length:
-                return False
 
             # Report success only for an actual byte change relative to the
             # current logical version (which may already carry older patches
@@ -2073,6 +2357,442 @@ class FramedArchive:
             shutil.rmtree(token_dir)
             _fsync_directory(self.replays_dir)
             return True
+
+    # -- damaged payload repair --------------------------------------------
+
+    def _enumerate_repair_targets_locked(self, station, seq, length, digest_hex):
+        """List every same (station, seq) base copy eligible for repair.
+
+        The current record's immutable base plus every active replay pin whose
+        batch belongs to ``station`` and carries this seq and the same
+        original-payload SHA-256.  Hard links (shared inodes) are reported as
+        one group carrying every path that names the inode, because repairing
+        the bytes means re-pointing every one of those names; independent
+        copies form their own single-path groups.  Caller holds the commit
+        lock.
+        """
+        version = self._current_version(station, seq)
+        if version is None:
+            return None, []
+        if version['length'] != length or version['sha256'] != digest_hex:
+            return None, []
+
+        groups = []
+        by_ident = {}
+
+        def add(path, kind, token=None):
+            path = Path(path)
+            quarantine = None
+            try:
+                st = path.stat()
+            except OSError:
+                # A missing serving path was isolated: its damaged inode still
+                # lives in the quarantine sibling next to it.  Group every name
+                # that shared that inode so the repair re-links them to one
+                # fresh inode; an orphan missing name gets its own group.
+                key = None
+                try:
+                    for sibling in path.parent.iterdir():
+                        if sibling.name.startswith(QUARANTINE_PREFIX):
+                            qst = sibling.stat()
+                            key = ('quarantine', qst.st_dev, qst.st_ino)
+                            quarantine = str(sibling)
+                            break
+                except OSError:
+                    key = None
+                if key is None:
+                    key = ('missing', str(path))
+            else:
+                key = (st.st_dev, st.st_ino)
+            member = {'path': str(path), 'kind': kind, 'token': token,
+                      'quarantine': quarantine}
+            if key in by_ident:
+                by_ident[key]['paths'].append(member)
+            else:
+                group = {'paths': [member]}
+                by_ident[key] = group
+                groups.append(group)
+
+        add(Path(version['base_path']), 'record')
+
+        # Active replay batches for the same station.  Ended/removed batches
+        # are simply absent from disk.
+        if self.replays_dir.is_dir():
+            for doc_path in sorted(
+                    self.replays_dir.glob(REPLAY_TOKEN_PREFIX + '*/replay.json')):
+                try:
+                    with open(doc_path, 'r', encoding='utf-8') as handle:
+                        doc = json.load(handle)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(doc, dict) or doc.get('station') != station:
+                    continue
+                token = doc.get('token')
+                records = doc.get('records')
+                if not isinstance(token, str) or not isinstance(records, dict):
+                    continue
+                entry = records.get(str(seq))
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get('sha256') != digest_hex or entry.get('length') != length:
+                    continue
+                pin_rel = entry.get('pin')
+                if not isinstance(pin_rel, str):
+                    continue
+                pin_path = self.replays_dir / token / pin_rel
+                add(pin_path, 'pin', token=token)
+        return version, groups
+
+    def _group_is_damaged_locked(self, group, version, length, digest_hex):
+        """Whether one inode group is damaged; quarantine bad present copies.
+
+        A group with no surviving serving path was already isolated (its bad
+        inode remains only as a quarantine sibling) and stays damaged.  A
+        present serving file proves itself by hash: quarantine siblings left
+        beside a repaired, valid replacement do not re-taint the group.
+        """
+        paths = [Path(member['path']) for member in group['paths']]
+        existing = [path for path in paths if path.is_file()]
+        if not existing:
+            return True
+        # Every present name in a group names the same inode; verify once.
+        probe = existing[0]
+        if self._file_matches_digest(probe, length, digest_hex):
+            return False
+        # Proven bad: isolate every name that still points at the bad inode.
+        self._isolate_inode_locked(probe)
+        return True
+
+    def _repair_plan_state_locked(self, station, seq, length, digest_hex):
+        """Resolve the current version and its damaged inode groups.
+
+        Returns ``(version, damaged_groups)``.  Healthy groups are never part
+        of the repair.  Returns ``(None, [])`` when the identity or its current
+        version is unusable.
+        """
+        version, groups = self._enumerate_repair_targets_locked(
+            station, seq, length, digest_hex)
+        if version is None:
+            return None, []
+        damaged = []
+        for group in groups:
+            if self._group_is_damaged_locked(group, version, length, digest_hex):
+                damaged.append(group)
+        return version, damaged
+
+    def _write_repair_plan(self, txn_dir, state, station, seq,
+                           length, digest_hex, signature, groups):
+        plan = {
+            'state': state,
+            'station': station,
+            'seq': seq,
+            'length': length,
+            'sha256': digest_hex,
+            'signature': signature,
+            'groups': groups,
+        }
+        tmp = txn_dir / (REPAIR_PLAN_NAME + '.tmp')
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            json.dump(plan, handle, separators=(',', ':'))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp), str(txn_dir / REPAIR_PLAN_NAME))
+        _fsync_directory(txn_dir)
+
+    @staticmethod
+    def _place_replacement(stage_path, dest_path):
+        """Publish the staged payload at one path (hard link or bounded copy)."""
+        try:
+            os.link(stage_path, dest_path)
+        except OSError:
+            with open(stage_path, 'rb') as src, open(dest_path, 'wb') as dst:
+                while True:
+                    block = src.read(STREAM_CHUNK)
+                    if not block:
+                        break
+                    dst.write(block)
+                dst.flush()
+                os.fsync(dst.fileno())
+
+    def _commit_repair_locked(self, txn_dir, spool_path, station, seq,
+                              length, digest_hex, signature, groups):
+        """Run the all-or-nothing repair commit; caller holds the lock."""
+        # Re-resolve under the lock: the current record must still be the exact
+        # version seen at call time and every planned group must still be
+        # damaged.  A repair committed elsewhere meanwhile leaves nothing to do.
+        current_meta_path = self.records_dir / station / str(seq) / 'meta.json'
+        try:
+            with open(current_meta_path, 'r', encoding='utf-8') as handle:
+                current_meta = json.load(handle)
+        except OSError:
+            return False
+        if self._meta_signature(current_meta) != signature:
+            return False
+
+        plan_groups = []
+        for group in groups:
+            members = []
+            for member in group['paths']:
+                path = Path(member['path'])
+                # Repaired concurrently: a present, hash-valid name is dropped
+                # from this transaction; a missing or still-bad name is fixed.
+                if path.is_file() and self._file_matches_digest(
+                        path, length, digest_hex):
+                    continue
+                members.append({
+                    'path': str(path),
+                    'kind': member.get('kind'),
+                    'token': member.get('token'),
+                    'quarantine': member.get('quarantine'),
+                    'placed': False,
+                })
+            if members:
+                plan_groups.append({'paths': members})
+        if not plan_groups:
+            return False
+
+        txn_dir.mkdir(parents=True, exist_ok=False)
+        stage_path = txn_dir / REPAIR_STAGE_NAME
+        # The verified spool becomes the transaction's staged original payload.
+        try:
+            os.link(spool_path, stage_path)
+        except OSError:
+            with open(spool_path, 'rb') as src, open(stage_path, 'wb') as dst:
+                while True:
+                    block = src.read(STREAM_CHUNK)
+                    if not block:
+                        break
+                    dst.write(block)
+                dst.flush()
+                os.fsync(dst.fileno())
+        _fsync_directory(txn_dir)
+
+        self._write_repair_plan(txn_dir, REPAIR_STATE_PREPARED, station, seq,
+                                length, digest_hex, signature, plan_groups)
+
+        # Phase A: for every damaged group, isolate each name that still points
+        # at the bad inode (rename to a quarantine sibling), then re-point the
+        # name at the staged, verified payload.  Members of one group are
+        # hard-linked to one fresh inode (bounded copy fallback where the
+        # filesystem rejects links).  The plan records progress so a crash here
+        # is recoverable as "all involved copies still isolated".
+        for group in plan_groups:
+            for member in group['paths']:
+                path = Path(member['path'])
+                if path.exists():
+                    quarantine = self._quarantine_path(path)
+                    os.replace(str(path), str(quarantine))
+                    _fsync_directory(path.parent)
+                    member['quarantine'] = str(quarantine)
+                self._place_replacement(stage_path, path)
+                _fsync_directory(path.parent)
+                member['placed'] = True
+                self._write_repair_plan(txn_dir, REPAIR_STATE_PREPARED,
+                                        station, seq, length, digest_hex,
+                                        signature, plan_groups)
+                # Deterministic crash window used by the SIGKILL acceptance test.
+                _repair_commit_seam()
+
+        # Phase B: all copies are restored.  Publishing the ``committed``
+        # marker is the single all-or-nothing commit point.
+        self._write_repair_plan(txn_dir, REPAIR_STATE_COMMITTED, station, seq,
+                                length, digest_hex, signature, plan_groups)
+
+        # Phase C: the repair is committed; erase the damaged bytes it
+        # replaced.  Until the marker they must remain on disk so an
+        # uncommitted rollback can leave every copy isolated.
+        self._discard_committed_quarantines(plan_groups)
+
+        # Post-commit durability: every replacement and directory entry is on
+        # disk before the marker's directory fsync returns.
+        for group in plan_groups:
+            for member in group['paths']:
+                _fsync_directory(Path(member['path']).parent)
+        shutil.rmtree(txn_dir, ignore_errors=True)
+        _fsync_directory(self.repairs_dir)
+        return True
+
+    def _discard_committed_quarantines(self, groups):
+        """Delete the damaged originals replaced by a committed repair."""
+        seen = set()
+        for group in groups:
+            for member in group.get('paths', ()):
+                quarantine = member.get('quarantine')
+                if not isinstance(quarantine, str) or quarantine in seen:
+                    continue
+                seen.add(quarantine)
+                try:
+                    os.unlink(quarantine)
+                    _fsync_directory(Path(quarantine).parent)
+                except FileNotFoundError:
+                    pass
+
+    def _recover_repair_txns_locked(self):
+        """Resolve interrupted repair transactions after a kill or reopen.
+
+        A ``committed`` transaction always finishes its (idempotent) cleanup;
+        an uncommitted one rolls back so all involved copies stay quarantined.
+        Caller holds the commit lock.
+        """
+        if not self.repairs_dir.is_dir():
+            return
+        for txn_dir in sorted(self.repairs_dir.iterdir()):
+            if not txn_dir.is_dir() or not txn_dir.name.startswith(REPAIR_TXN_PREFIX):
+                continue
+            plan_path = txn_dir / REPAIR_PLAN_NAME
+            try:
+                plan = json.loads(plan_path.read_text(encoding='utf-8'))
+                state = plan.get('state')
+                groups = plan.get('groups', ())
+            except (OSError, ValueError):
+                # No readable plan: nothing was published; quarantine any
+                # partial placement and drop the directory.
+                self._rollback_repair_dir_locked(txn_dir, ())
+                continue
+            if state == REPAIR_STATE_COMMITTED:
+                # The commit published; make sure every replacement is present
+                # (a kill between the last placement and cleanup cannot lose a
+                # committed repair), erase the replaced damaged originals, then
+                # remove the transaction bookkeeping.
+                stage = txn_dir / REPAIR_STAGE_NAME
+                for group in groups:
+                    for member in group.get('paths', ()):
+                        path = Path(member['path'])
+                        if not path.is_file() and stage.is_file():
+                            self._place_replacement(stage, path)
+                            _fsync_directory(path.parent)
+                self._discard_committed_quarantines(groups)
+                shutil.rmtree(txn_dir, ignore_errors=True)
+                _fsync_directory(self.repairs_dir)
+            else:
+                self._rollback_repair_dir_locked(txn_dir, groups)
+
+    def _rollback_repair_dir_locked(self, txn_dir, groups):
+        """Undo an uncommitted repair: keep all involved copies isolated.
+
+        State is derived from disk (not the last persisted plan), because a
+        forced kill can land between the replacement rename and the plan
+        update that records ``placed``.  A replacement this transaction
+        published exists next to the quarantine sibling holding the damaged
+        original; removing the replacement restores the all-isolated state.
+        A target whose serving path is still absent is already isolated.
+        """
+        for group in groups:
+            for member in group.get('paths', ()):
+                path = Path(member['path'])
+                quarantine = member.get('quarantine')
+                has_quarantine = (
+                    isinstance(quarantine, str) and Path(quarantine).exists()
+                ) or self._has_quarantine(path.parent)
+                if path.is_file() and has_quarantine:
+                    try:
+                        path.unlink()
+                        _fsync_directory(path.parent)
+                    except FileNotFoundError:
+                        pass
+        shutil.rmtree(txn_dir, ignore_errors=True)
+        _fsync_directory(self.repairs_dir)
+
+    def repair_payload(self, station, seq, source):
+        """Restore damaged base-payload copies from the recorder's original.
+
+        ``source`` is a blocking, possibly short-reading, non-rereadable byte
+        stream whose bytes are the complete original payload exactly as the
+        recorder retained it.  Based on the current record at call time, the
+        repair covers that record's base and every active replay pin of the
+        same station/seq whose original-payload digest matches.
+
+        The source is streamed through bounded buffers (never assembled in
+        memory) and is accepted only when its length and SHA-256 strictly
+        match the committed originals.  The repair is one crash-atomic
+        transaction: a forced termination leaves either every involved copy
+        still quarantined or every copy fully restored.  Observation identity,
+        calibration, station quota and replay retirement eligibility are
+        untouched.
+
+        Returns ``True`` only when the source matched exactly, the current
+        record was still the call-time version throughout, and at least one
+        damaged copy was restored.  Returns ``False`` (publishing nothing)
+        when the identity is absent, the source is short or carries extra
+        bytes, the digest differs, the current version changed concurrently,
+        or there was nothing damaged to repair.
+        """
+        if station not in self._station_set or not _valid_uint_seq(seq):
+            return False
+
+        # Phase 0 (lock-free pre-check): establish the current version and the
+        # set of damaged copies.  Streaming the source only starts once a
+        # damaged copy is known to exist.
+        with self._write_lock():
+            self._recover_repair_txns_locked()
+            version = self._current_version(station, seq)
+            if version is None:
+                return False
+            length = version['length']
+            digest_hex = version['sha256']
+            if not isinstance(digest_hex, str):
+                return False
+            signature = self._meta_signature(version['meta'])
+            version, damaged = self._repair_plan_state_locked(
+                station, seq, length, digest_hex)
+            if version is None or not damaged:
+                return False
+            # Snapshot the planned groups (nested path dicts) for the commit.
+            groups = [{'paths': [dict(member) for member in group['paths']]}
+                      for group in damaged]
+
+        # Phase 1: stream the recorder's original through a bounded spool,
+        # enforcing the exact committed length and digest.  No archive byte is
+        # touched while blocked on this stream, so other identities keep
+        # receiving and a blocked healthy reader is never stalled.
+        spool = _Spool(self.tmp_dir)
+        try:
+            read = source.read
+            remaining = length
+            while remaining > 0:
+                want = STREAM_CHUNK if remaining > STREAM_CHUNK else remaining
+                block = read(want)
+                if not block:
+                    spool.discard()
+                    return False
+                if len(block) > remaining:
+                    spool.discard()
+                    return False
+                spool.write(block)
+                remaining -= len(block)
+            # The stream must end exactly at the original length: one more
+            # read has to return EOF; any extra byte rejects the candidate.
+            tail = read(1)
+            if tail:
+                spool.discard()
+                return False
+            spool.close()
+            if spool.length != length or spool.digest() != digest_hex:
+                spool.discard()
+                return False
+
+            txn_name = '%s%d-%s' % (REPAIR_TXN_PREFIX, os.getpid(),
+                                    uuid.uuid4().hex)
+            txn_dir = self.repairs_dir / txn_name
+            with self._write_lock():
+                # Finish any interrupted transaction before starting ours.
+                self._recover_repair_txns_locked()
+                try:
+                    published = self._commit_repair_locked(
+                        txn_dir, spool.path, station, seq, length,
+                        digest_hex, signature, groups)
+                except BaseException:
+                    # A failure inside the commit must never leave a
+                    # half-published transaction visible.
+                    self._recover_repair_txns_locked()
+                    raise
+                if not published:
+                    return False
+            # Refresh cached damage flags for this identity.
+            self._refresh_station(station)
+            return True
+        finally:
+            spool.cleanup()
 
 
 # ---------------------------------------------------------------------------
